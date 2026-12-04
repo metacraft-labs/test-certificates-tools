@@ -306,7 +306,10 @@ and cannot get them fails, and says so. `notes push` runs the repository's
 turns that off through the library, `PushOptions.runHooks`, so it does not
 re-enter the hook). When that hook is `hook pre-push`, it sees only the notes
 ref and does nothing. `PushOptions.timeoutMs` bounds a push's network time
-from the library; the command sets no limit.
+from the library; the command sets no limit. A program that embeds the library
+and resolved a git of its own passes it as `PushOptions.gitExe` (and
+`fetchNotes(gitExe = …)`), so the push runs that git rather than the first
+`git` on `PATH`; the command uses `PATH`.
 
 `publish`, `push` and `fetch` make commits on the notes ref. They are made
 with git's configured identity. Where git has none — a CI container, say —
@@ -382,8 +385,9 @@ push`, or `git push origin refs/notes/…`, runs the hook without it pushing
 - **Its own push runs no hook** (`git push --no-verify`), so it does not
   re-enter itself. The library call is `prePushHook`, which passes
   `PushOptions.runHooks = false` to `pushNotes`.
-- **Bounded time.** Its network operations — every push attempt, the fetches
-  and backoff between them — share a budget of 60 seconds;
+- **Bounded time.** Everything it does — working out what the push introduces,
+  every push attempt, the fetches, merges and backoff between them, and reading
+  a note a partial clone lacks — shares a budget of 60 seconds;
   `TEST_CERTIFICATES_HOOK_TIMEOUT` (whole seconds, at least 1) changes it.
   There is no unlimited setting
   ([Tooling §4.3](https://github.com/metacraft-labs/test-certificates-spec/blob/latest/Tooling.md#43-publishing-pushing-and-the-time-budget)):
@@ -395,6 +399,18 @@ push`, or `git push origin refs/notes/…`, runs the hook without it pushing
   a controlling terminal there, so an `ssh` that would ask for a passphrase on the
   terminal fails at once (use an agent) instead of waiting unseen for the
   budget to run out. Interrupting the push (Ctrl-C) stops them as well.
+- **Partial clones.** Deciding what a push introduces fetches nothing. A remote
+  object the clone lacks counts as unknown, so the remote-tracking refs stand in
+  for it, and with no certificates to carry the hook touches no remote. This
+  relies on `GIT_NO_LAZY_FETCH`. With a git that ignores it (2.38.5 does; 2.42.2
+  and 2.53.0 do not) a lookup can start a fetch, which the budget then stops. In a `tree:0` clone
+  with declared scopes and certificates in the store, a tree the clone lacks is
+  reported as a warning, because telling whether it is certified would take a
+  fetch. A certificate for a commit's own tree still travels, and the hook then
+  fetches the trees of that commit's scopes within the budget. Only a certificate
+  for a declared scope, on a commit with no other, stays behind:
+  `test-certificates notes publish <commit>` and `notes push`, which may fetch,
+  carry it, and a `blob:none` clone does not need them.
 - **Opting out of one push:** `TEST_CERTIFICATES_HOOK=off git push …` (also
   `0`, `false`, `no`). The hook says it skipped propagation. `git push
 --no-verify` skips every `pre-push` hook, this one included.
@@ -437,6 +453,9 @@ Library: `prePushHook(dir, remoteName, remoteUrl, input, roots, options):
 HookReport` (`introducedCount` is how many commits the push introduces;
 `certified` lists those whose certificates were carried), `parsePrePushInput(text)`, `installPrePushHook(dir)`,
 `PrePushHookScript`.
+`introducedCommits(dir, remoteName, input, options): IntroducedCommits` answers
+which commits such a push introduces (Tooling §4.2), for a caller that has to
+decide something about them before pushing.
 
 ## Carrying certificates with every push
 
@@ -503,7 +522,8 @@ or `unreadable`.
 | `notes import` reports `no note` for a commit whose push carried some | Both sides must use the same notes ref: `git config testCertificates.notesRef` (default `refs/notes/test-certificates/certificates`).                                                                                                                                                                                                                       |
 | A scoped certificate never reaches the receiving side                 | Its scope must be declared (`git config --get-regexp '^testcertificatesscope'`) on the pushing side to be published, and on the importing side to be imported. Each section is one scope: `src` and `lib` in one section is not the scope `src`.                                                                                                            |
 | `find` reports `unreadable`                                           | A permission problem, reported rather than read as "nothing found": fix the directory's permissions.                                                                                                                                                                                                                                                        |
-| The push takes as long as the time budget                             | The remote does not answer the notes push. Lower `TEST_CERTIFICATES_HOOK_TIMEOUT`, or opt out of the push with `TEST_CERTIFICATES_HOOK=off`.                                                                                                                                                                                                                |
+| The push takes as long as the time budget                             | The remote does not answer the notes push, or the push is a first one to a remote with no remote-tracking refs and the repository declares scopes: the whole history is then considered, and each tree's scoped tree computed. Lower or raise `TEST_CERTIFICATES_HOOK_TIMEOUT` to suit, or opt out of the push with `TEST_CERTIFICATES_HOOK=off`.           |
+| `could not read trees for the declared scopes` in a partial clone     | The clone was made with a `tree:0` filter and lacks a tree a scope needs, and the hook does not fetch to find out whether there is anything to carry. Certificates for a commit's own tree still travel. For a scoped one, run `test-certificates notes publish <commit>` and `notes push <remote>`, or use a `blob:none` clone.                            |
 
 ## Environment
 

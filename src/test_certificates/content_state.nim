@@ -94,11 +94,12 @@ proc scopePathProblem*(path: string): string =
   ""
 
 proc repositoryTreeAlgorithm*(
-    repository: string
+    repository: string, gitExe = DefaultGitExe
 ): tuple[ok: bool, algorithm: ContentAlgorithm, problem: string] =
   ## The ``git-tree-*`` algorithm matching the repository's object format,
   ## the one a producer SHOULD use (Content-Id §4).
-  let format = git(repository, ["rev-parse", "--show-object-format"])
+  ## ``gitExe`` as for ``git.gitRun``.
+  let format = git(repository, ["rev-parse", "--show-object-format"], gitExe = gitExe)
   if not format.ok:
     return (false, caGitTreeSha1, format.failure)
   case singleLine(format.stdout)
@@ -222,7 +223,7 @@ proc detectUnmerged(
   (true, @[Refusal(condition: ncUnmerged, paths: paths)], "")
 
 proc readObjects*(
-    toplevel: string, objectIds: openArray[string], kind: string
+    toplevel: string, objectIds: openArray[string], kind: string, context = GitContext()
 ): tuple[ok: bool, contents: seq[string], problem: string] =
   ## The raw content of each object, in order, each required to be of type
   ## ``kind`` (``blob``, ``tree``). One ``cat-file --batch`` for all of
@@ -231,7 +232,7 @@ proc readObjects*(
     return (true, @[], "")
   when defined(windows):
     for oid in objectIds:
-      let one = git(toplevel, ["cat-file", kind, oid])
+      let one = git(context, toplevel, ["cat-file", kind, oid])
       if not one.ok:
         return (false, @[], one.failure)
       result.contents.add one.stdout
@@ -239,8 +240,9 @@ proc readObjects*(
   else:
     # `cat-file --batch`: for each requested id, `<oid> SP <type> SP <size>
     # LF <content> LF` (git-cat-file(1), "BATCH OUTPUT").
-    let batch =
-      git(toplevel, ["cat-file", "--batch"], input = @objectIds.join("\n") & "\n")
+    let batch = git(
+      context, toplevel, ["cat-file", "--batch"], input = @objectIds.join("\n") & "\n"
+    )
     if not batch.ok:
       return (false, @[], batch.failure)
     var at = 0
@@ -321,17 +323,21 @@ proc manifestOfTree(toplevel, tree: string): tuple[ok: bool, digest, problem: st
   manifestDigest(entries)
 
 proc scopedTreeOf*(
-    toplevel, tree: string, scope: openArray[string], indexFile: string
+    toplevel, tree: string,
+    scope: openArray[string],
+    indexFile: string,
+    context = GitContext(),
 ): tuple[ok: bool, tree, problem: string] =
   ## Content-Id §4.1, "Scoped": the tree holding the in-scope entries of
   ## ``tree`` at their FULL paths, selected with literal pathspecs, built in
   ## ``indexFile`` (a path that does not exist yet; it is left behind for
   ## the caller to remove with its directory). ``scope`` is not validated
   ## here: callers check every path with ``scopePathProblem`` first.
-  let empty = git(toplevel, ["read-tree", "--empty"], indexFile)
+  let empty = git(context, toplevel, ["read-tree", "--empty"], indexFile)
   if not empty.ok:
     return (false, "", empty.failure)
   let listing = git(
+    context,
     toplevel,
     @["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", tree, "--"] & @scope,
   )
@@ -339,6 +345,7 @@ proc scopedTreeOf*(
     return (false, "", listing.failure)
   if listing.stdout.len > 0:
     let info = git(
+      context,
       toplevel,
       ["update-index", "-z", "--index-info"],
       indexFile,
@@ -346,7 +353,12 @@ proc scopedTreeOf*(
     )
     if not info.ok:
       return (false, "", info.failure)
-  let written = git(toplevel, ["write-tree"], indexFile)
+  # `--missing-ok`: every entry was just listed from an existing tree, so
+  # there is nothing to verify, and in a partial clone the check would make
+  # `write-tree` fetch every in-scope blob the clone was made without. The
+  # tree it writes depends only on the entries.
+  # https://git-scm.com/docs/git-write-tree
+  let written = git(context, toplevel, ["write-tree", "--missing-ok"], indexFile)
   if not written.ok:
     return (false, "", written.failure)
   (true, singleLine(written.stdout), "")

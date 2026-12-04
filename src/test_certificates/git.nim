@@ -18,6 +18,10 @@ when defined(windows):
 else:
   import std/posix
 
+const DefaultGitExe* = "git"
+  ## The git a command runs unless its caller names another: the first
+  ## ``git`` on ``PATH``.
+
 type
   OutputSink* = proc(data: openArray[char]): bool {.closure.}
     ## Receives a process's standard output piece by piece as it arrives
@@ -47,6 +51,14 @@ type
     ok*: bool
     stdout*: string
     failure*: string ## A sentence naming the command and why it failed.
+
+  GitContext* = object
+    ## How every command of one operation runs, for code that spawns git on
+    ## behalf of an operation it does not own (``scopes``, ``content_state``).
+    ## The default value is the default git, nothing added, and no limit.
+    gitExe*: string ## As for ``gitRun``.
+    env*: seq[(string, string)] ## Added to each command's environment.
+    deadline*: Deadline ## No command outlives it.
 
 proc deadlineIn*(ms: int): Deadline =
   ## ``ms`` milliseconds from now; no limit when ``ms`` is 0 or less.
@@ -725,6 +737,21 @@ const PathspecEnvironment* = [
   ("GIT_TERMINAL_PROMPT", "0"),
 ]
 
+const NoLazyFetch* = ("GIT_NO_LAZY_FETCH", "1")
+  ## For a command's ``env``: it answers from this repository's objects alone.
+  ## In a partial clone git otherwise fetches an absent object from the
+  ## promisor remote, inside commands that look purely local (``rev-parse``,
+  ## ``write-tree``), with no time limit of their own; a child process inherits
+  ## the variable.
+  ## See GIT_NO_LAZY_FETCH in https://git-scm.com/docs/git
+  ##
+  ## The variable rather than the ``--no-lazy-fetch`` option, because a git
+  ## that predates the feature ignores a variable but stops with "unknown
+  ## option" at an option, which would break every command here. Measured:
+  ## git 2.42.2, 2.44.2 and 2.53.0 honour the variable, 2.38.5 ignores it. Such
+  ## a git still lazy-fetches, so a caller with a time budget does not rely on
+  ## this alone (``GitContext.deadline``).
+
 proc gitRun*(
     cwd: string,
     args: openArray[string],
@@ -733,6 +760,7 @@ proc gitRun*(
     env: openArray[(string, string)] = [],
     timeoutMs = 0,
     onStdout: OutputSink = nil,
+    gitExe = DefaultGitExe,
 ): GitRun =
   ## Run ``git <args>`` in ``cwd`` and answer everything it did: its exit
   ## status, stdout and stderr, apart. For the callers that must tell one
@@ -744,6 +772,11 @@ proc gitRun*(
   ## repository's, with the split index and the filesystem monitor off for
   ## the command (both would otherwise make git write outside, or trust state
   ## from outside, the temporary index).
+  ##
+  ## ``gitExe`` is the git to run: a path, or a name looked up on ``PATH``.
+  ## A program embedding this library that has resolved its own git (a build
+  ## tool that pins one) passes it, so the library never runs a different
+  ## git than its caller does. "" means ``DefaultGitExe``.
   var environment = @PathspecEnvironment
   var argv: seq[string]
   if indexFile.len > 0:
@@ -751,7 +784,15 @@ proc gitRun*(
     argv.add ["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false"]
   environment.add env
   argv.add args
-  runProcess("git", argv, cwd, environment, input, timeoutMs, onStdout)
+  runProcess(
+    if gitExe.len == 0: DefaultGitExe else: gitExe,
+    argv,
+    cwd,
+    environment,
+    input,
+    timeoutMs,
+    onStdout,
+  )
 
 proc git*(
     cwd: string,
@@ -760,10 +801,11 @@ proc git*(
     input = "",
     env: openArray[(string, string)] = [],
     timeoutMs = 0,
+    gitExe = DefaultGitExe,
 ): GitStep =
   ## Run ``git <args>`` in ``cwd`` (see ``gitRun``): success with its
   ## stdout, or a sentence naming the command, its status and its stderr.
-  let run = gitRun(cwd, args, indexFile, input, env, timeoutMs)
+  let run = gitRun(cwd, args, indexFile, input, env, timeoutMs, gitExe = gitExe)
   let shown = "`git " & args.join(" ") & "`"
   if not run.started:
     return GitStep(failure: "could not run " & shown & ": " & run.failure)
@@ -772,6 +814,33 @@ proc git*(
       failure: shown & " failed (exit " & $run.exitCode & "): " & run.stderr.strip()
     )
   GitStep(ok: true, stdout: run.stdout)
+
+proc gitRun*(
+    context: GitContext,
+    cwd: string,
+    args: openArray[string],
+    indexFile = "",
+    input = "",
+    onStdout: OutputSink = nil,
+): GitRun =
+  ## ``gitRun`` as ``context`` says.
+  gitRun(
+    cwd, args, indexFile, input, context.env, context.deadline.remainingMs, onStdout,
+    context.gitExe,
+  )
+
+proc git*(
+    context: GitContext,
+    cwd: string,
+    args: openArray[string],
+    indexFile = "",
+    input = "",
+): GitStep =
+  ## ``git`` as ``context`` says.
+  git(
+    cwd, args, indexFile, input, context.env, context.deadline.remainingMs,
+    context.gitExe,
+  )
 
 proc singleLine*(output: string): string =
   ## The one line a plumbing command printed, without its terminator only:

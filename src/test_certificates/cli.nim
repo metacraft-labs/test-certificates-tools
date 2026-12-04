@@ -24,18 +24,11 @@
 ##   reported on standard error.
 
 import std/[os, sequtils, strutils]
-import ./[roots, put, find, prune, content_state, notes, hook, scopes]
+import ./[roots, put, find, prune, content_state, notes, hook, scopes, version]
 
-const
-  Version* = block:
-    ## Single-sourced from the nimble file, read at compile time.
-    var v = ""
-    for line in staticRead("../../test_certificates.nimble").splitLines:
-      if line.startsWith("version") and '"' in line:
-        v = line.split('"')[1]
-    doAssert v.len > 0, "no version in test_certificates.nimble"
-    v
-  Usage* = """
+export Version
+
+const Usage* = """
 Usage:
   test-certificates store-root
   test-certificates put [--system <user>] <file>...|-
@@ -572,9 +565,15 @@ proc prePushCommand(io: CliIo, args: seq[string]): int =
   if report.problems.len > 0:
     for p in report.problems:
       hookSay io, "warning: " & p
+    # Only notes that were published can be pushed by a retry of the push.
+    let retry =
+      if report.publishRan and report.published.ok:
+        ""
+      else:
+        "`test-certificates notes publish <commit>` and then "
     hookSay io,
       "warning: certificates were NOT fully propagated; the push continues. " &
-        "Retry with `test-certificates notes push " & report.target & "`."
+        "Retry with " & retry & "`test-certificates notes push " & report.target & "`."
 
 proc hookCommand(io: CliIo, args: seq[string]): int =
   if args.len == 0:

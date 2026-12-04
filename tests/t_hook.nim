@@ -20,6 +20,11 @@
 ##   commits made by ``git fast-import``; in-process, so the allocator's
 ##   high-water mark can be read. Batched scoped trees choose what one batch
 ##   chooses.
+## * Partial clones: real `--filter` clones over a real transport. A remote
+##   object the clone lacks gives §4.2's commit set and no network operation;
+##   declared scopes read no blob; a tree or a note the clone lacks, with a
+##   promisor that never answers, stays inside the budget; a note it lacks is
+##   still fetched when the promisor answers.
 ##
 ## Most hooks here are a two-line script that counts its invocations and
 ## then execs the built binary by absolute path, so the count observes
@@ -31,7 +36,7 @@
 ## crash of the binary cannot be provoked on demand and what is under test is
 ## the installed hook script's answer to one.
 
-import std/[monotimes, sequtils, unittest]
+import std/[monotimes, sequtils, tables, unittest]
 import ./helpers
 import test_certificates
 
@@ -530,11 +535,14 @@ proc importHistory(dir: string, count: int, scoped: bool) =
     discard gitIn(dir, ["fast-import", "--quiet"], input = stream)
     i = last + 1
 
-proc hookInProcess(c: Clone, remote, tip: string, batchTrees = 0): HookReport =
+proc hookInProcess(
+    c: Clone, remote, tip: string, batchTrees = 0, timeoutMs = DefaultHookTimeoutMs
+): HookReport =
   ## The hook as a library call, for a push of ``main`` to the URL
-  ## ``remote`` that does not have it.
+  ## ``remote`` that does not have it, within the budget ``timeoutMs``.
   var options = defaultHookOptions()
   options.batchTrees = batchTrees
+  options.push.timeoutMs = timeoutMs
   prePushHook(
     c.dir,
     "",
@@ -609,10 +617,836 @@ suite "hook pre-push, long histories":
     require scopedId.outcome == coComputed
     putIn(a, certificateText(scopedId.id))
     certify(a, treeOf(a.dir, commit(3)))
-    let small = hookInProcess(a, remote, tip, batchTrees = 7)
+    # This test compares two batchings of the same walk; the hook's time
+    # budget is separate behaviour, tested in "hook pre-push, partial clones"
+    # and "hook pre-push, the git it runs". With 7-tree batches the walk spawns
+    # git about 430 times, which took over the 60 s default on CI's macOS
+    # leg (889 of 3,000 commits in 60 s on Windows) against 9-23 s on Linux,
+    # so under the default the verdict depended on how fast the host spawns
+    # git. Each call therefore gets an explicit, still finite budget sized
+    # well above the slowest leg seen.
+    const BatchingBudgetMs = 900_000
+    let small =
+      hookInProcess(a, remote, tip, batchTrees = 7, timeoutMs = BatchingBudgetMs)
     checkpoint small.problems.join("\n")
     check small.introducedCount == Commits
     check small.certified == @[commit(509), commit(3)]
-    let whole = hookInProcess(a, remote, tip, batchTrees = Commits + 1)
+    let whole = hookInProcess(
+      a, remote, tip, batchTrees = Commits + 1, timeoutMs = BatchingBudgetMs
+    )
     check whole.certified == small.certified
     check whole.introducedCount == Commits
+
+# ---------------------------------------------------------------------------
+# Partial clones (Tooling §4.2, §4.3)
+# ---------------------------------------------------------------------------
+
+const
+  StallSeconds = 20
+  HookBudget = ("TEST_CERTIFICATES_HOOK_TIMEOUT", "2")
+    ## Far below the stall, so a hook that waits for the stall cannot pass.
+  WithinBudgetMs = 15_000
+    ## A generous bound for a 2 s budget on a slow machine, still below the
+    ## 20 s stall a single unbudgeted command would wait for.
+
+proc fileUrl(path: string): string =
+  ## A filter is only honoured over a real transport; a plain path is copied
+  ## by the local clone optimisation, whole.
+  when defined(windows):
+    "file:///" & path.replace('\\', '/')
+  else:
+    "file://" & path
+
+proc newPartialClone(scratch, remote, name, filter: string): Clone =
+  ## A real partial clone of ``remote``, with no worktree, so that it holds no
+  ## blob the checkout would have fetched.
+  discard gitIn(remote, ["config", "uploadpack.allowFilter", "true"])
+  result.dir = scratch / name
+  result.store = scratch / (name & "-store")
+  discard gitIn(
+    scratch,
+    ["clone", "-q", "--no-checkout", "--filter=" & filter, fileUrl(remote), result.dir],
+  )
+  result.env = isolatedEnv(scratch, result.store)
+
+proc isAbsent(c: Clone, oid: string): bool =
+  ## Whether this clone lacks the object, asked so that asking cannot fetch it.
+  gitWith(c.dir, ["cat-file", "-e", oid], [NoLazyFetch]).exitCode != 0
+
+proc stallPromisor(c: Clone): seq[(string, string)] =
+  ## Point the clone's promisor remote at a helper that never answers
+  ## (`ext::sleep`, the same real stall as "one that never answers" above),
+  ## and answer the environment that allows that transport.
+  discard gitIn(c.dir, ["remote", "set-url", "origin", "ext::sleep " & $StallSeconds])
+  @[
+    HookBudget,
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "protocol.ext.allow"),
+    ("GIT_CONFIG_VALUE_0", "always"),
+  ]
+
+proc newTree(c: Clone, name, text: string): string =
+  ## A tree of one file, written without a worktree or an index.
+  let blob = gitIn(c.dir, ["hash-object", "-w", "--stdin"], input = text).strip()
+  gitIn(c.dir, ["mktree"], input = "100644 blob " & blob & "\t" & name & "\n").strip()
+
+proc commitOn(c: Clone, tree, parent: string): string =
+  gitIn(c.dir, ["commit-tree", "-m", "x", "-p", parent, tree]).strip()
+
+proc seedRemote(scratch: string): tuple[remote: string, seed: Clone] =
+  ## A remote whose ``main`` has two commits, with a directory and a file.
+  result.remote = newBareRemote(scratch)
+  result.seed = newClone(scratch, result.remote, "seed")
+  createDir(result.seed.dir / "src")
+  writeFile(result.seed.dir / "src" / "f", "one\n")
+  writeFile(result.seed.dir / "other", "x\n")
+  commitAll(result.seed.dir, "first")
+  writeFile(result.seed.dir / "src" / "f", "two\n")
+  commitAll(result.seed.dir, "second")
+  doAssert push(result.seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+
+proc pushLine(local, remoteOid: string): string =
+  "refs/heads/x " & local & " refs/heads/main " & remoteOid & "\n"
+
+proc millisSince(start: MonoTime): int64 =
+  (getMonoTime() - start).inMilliseconds
+
+proc gitWrapper(path, real, before: string): string =
+  ## An executable at ``path`` that runs the shell text ``before`` and then is
+  ## the real git. Justified, as the header of this file requires of a stand-in:
+  ## the real git does everything; the wrapper only makes observable or
+  ## provokable what cannot otherwise be (which git ran, a git that ignores a
+  ## variable, a stall at one chosen command).
+  writeFile(path, "#!/bin/sh\n" & before & "\nexec " & quoteShell(real) & " \"$@\"\n")
+  setFilePermissions(path, {fpUserRead, fpUserWrite, fpUserExec})
+  path
+
+suite "hook pre-push, partial clones":
+  test "a_remote_object_the_clone_lacks_makes_no_network_operation_with_a_stalled_promisor":
+    # §4.3: nothing to carry, no network operation. The remote object is the
+    # one §4.2 names, and looking it up used to make a lazy fetch.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, seed) = seedRemote(scratch)
+    let p = newPartialClone(scratch, remote, "partial", "blob:none")
+    let main = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+    discard commitFile(seed, "g", "moved on\n")
+    check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+    let moved = gitIn(seed.dir, ["rev-parse", "HEAD"]).strip()
+    check isAbsent(p, moved)
+    let mine = commitOn(p, newTree(p, "m", "mine\n"), main)
+    let stall = stallPromisor(p)
+    let trace = scratch / "trace"
+    let started = getMonoTime()
+    let run = hookDirect(p, pushLine(mine, moved), extra = stall & ("GIT_TRACE", trace))
+    let took = millisSince(started)
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "no stored certificates for the 1 commit(s)" in run.errors
+    check "warning" notin run.errors
+    # Not "within the budget": no time spent, and no fetch even attempted.
+    check took < WithinBudgetMs
+    check " fetch " notin readFile(trace)
+    check isAbsent(p, moved)
+
+  test "a_remote_object_the_clone_lacks_gives_the_commit_set_of_section_4_2":
+    # §4.2's table, third and fourth rows, with the old value really absent:
+    # everything new is introduced, what the tracking refs reach is not, and
+    # the unknown object is never treated as an exclusion it cannot be.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, seed) = seedRemote(scratch)
+    let p = newPartialClone(scratch, remote, "partial", "blob:none")
+    let main = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+    discard commitFile(seed, "g", "moved on\n")
+    check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+    let moved = gitIn(seed.dir, ["rev-parse", "HEAD"]).strip()
+    check isAbsent(p, moved)
+    let middleTree = newTree(p, "m", "middle\n")
+    let tipTree = newTree(p, "m", "tip\n")
+    let middle = commitOn(p, middleTree, main)
+    let tip = commitOn(p, tipTree, middle)
+    let publishedTree = treeOf(p.dir, main)
+    certify(p, middleTree)
+    certify(p, tipTree)
+    certify(p, publishedTree) # On the remote already: not introduced.
+
+    let tracked = hookDirect(p, pushLine(tip, moved))
+    checkpoint tracked.errors
+    check tracked.exitCode == 0
+    check "2 certified tree(s) among 2 pushed commit(s)" in tracked.errors
+    check remoteKeys(remote) == toHashSet([middleTree, tipTree])
+    check isAbsent(p, moved)
+
+    # No remote-tracking refs stand in for a URL: the whole history counts.
+    let byUrl = hookDirect(p, pushLine(tip, moved), [remote, remote])
+    checkpoint byUrl.errors
+    check byUrl.exitCode == 0
+    check "among 4 pushed commit(s)" in byUrl.errors
+    check remoteKeys(remote) == toHashSet([middleTree, tipTree, publishedTree])
+    check isAbsent(p, moved)
+
+    # Another entry's absent remote object excludes nothing either, and does
+    # not stop the entry whose remote object is known.
+    let mixed = hookDirect(
+      p,
+      pushLine(tip, main) & "refs/heads/y " & tip & " refs/heads/y " & moved & "\n",
+      [remote, remote],
+    )
+    checkpoint mixed.errors
+    check mixed.exitCode == 0
+    check "warning" notin mixed.errors
+    check "among 2 pushed commit(s)" in mixed.errors
+
+  test "declared_scopes_read_no_blob_of_a_blob_none_clone":
+    # `write-tree` checks every entry's object, which in a partial clone
+    # fetches them all, so a scope made every push reach the promisor.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, seed) = seedRemote(scratch)
+    let p = newPartialClone(scratch, remote, "partial", "blob:none")
+    let main = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+    discard gitIn(p.dir, ["config", "testCertificatesScope.s.path", "src"])
+    let blob = gitIn(p.dir, ["rev-parse", "origin/main:src/f"]).strip()
+    check isAbsent(p, blob)
+    let tree = treeOf(p.dir, main)
+    # The same scoped tree as a clone that has every blob computes.
+    let scope = DeclaredScope(names: @["s"], paths: @["src"])
+    let full = scopedTrees(seed.dir, 40, [tree], [scope])
+    check full.ok
+    let scoped = full.trees[tree][0]
+    # A commit of the same tree, new to the remote: pushed to a URL, so its
+    # history is what is introduced.
+    let again = commitOn(p, tree, main)
+
+    # Nothing certified, promisor stalled: nothing touches it.
+    let answering = gitIn(p.dir, ["remote", "get-url", "origin"]).strip()
+    let stall = stallPromisor(p)
+    let started = getMonoTime()
+    let quiet = hookDirect(p, pushLine(again, zeros()), [remote, remote], stall)
+    let took = millisSince(started)
+    checkpoint quiet.errors
+    check quiet.exitCode == 0
+    check "warning" notin quiet.errors
+    check took < WithinBudgetMs
+    check isAbsent(p, blob)
+
+    # Certified in the scope: published under that same tree, still no blob.
+    discard gitIn(p.dir, ["remote", "set-url", "origin", answering])
+    certify(p, scoped)
+    let carried = hookDirect(p, pushLine(again, zeros()), [remote, remote])
+    checkpoint carried.errors
+    check carried.exitCode == 0
+    check "warning" notin carried.errors
+    check remoteKeys(remote) == toHashSet([scoped])
+    check isAbsent(p, blob)
+
+  test "a_tree_the_clone_lacks_is_reported_within_the_budget":
+    # A tree:0 clone cannot tell what a scope selects without fetching, and
+    # with nothing known to carry the hook may not fetch: reported, not waited
+    # for, and the push goes on.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, seed) = seedRemote(scratch)
+    let p = newPartialClone(scratch, remote, "partial", "tree:0")
+    discard commitFile(seed, "g", "moved on\n")
+    check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+    discard gitIn(p.dir, ["fetch", "-q", "origin"])
+    let fetched = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+    let tree = gitIn(p.dir, ["log", "-1", "--format=%T", fetched]).strip()
+    check isAbsent(p, tree)
+    discard gitIn(p.dir, ["config", "testCertificatesScope.s.path", "src"])
+    let stall = stallPromisor(p)
+
+    # With an empty store no scoped tree can be certified: nothing is read,
+    # and there is nothing to warn about.
+    let empty = hookDirect(p, pushLine(fetched, zeros()), [remote, remote], stall)
+    checkpoint empty.errors
+    check empty.exitCode == 0
+    check "warning" notin empty.errors
+    check isAbsent(p, tree)
+
+    # With something stored, what a scope selects cannot be told without a
+    # fetch, and the report says what to do about it.
+    certify(p, repeat('a', 40))
+    let started = getMonoTime()
+    let run = hookDirect(p, pushLine(fetched, zeros()), [remote, remote], stall)
+    let took = millisSince(started)
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "could not read trees for the declared scopes" in run.errors
+    check "notes publish" in run.errors
+    check took < WithinBudgetMs
+    check isAbsent(p, tree)
+
+  proc treeZeroClone(
+      scratch: string
+  ): tuple[remote: string, seed, p: Clone, commit, tree: string] =
+    ## A ``tree:0`` clone with a declared scope, lacking the tree of the commit
+    ## it is about to push.
+    let (remote, seed) = seedRemote(scratch)
+    let p = newPartialClone(scratch, remote, "partial", "tree:0")
+    discard commitFile(seed, "g", "moved on\n")
+    check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+    discard gitIn(p.dir, ["fetch", "-q", "origin"])
+    let commit = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+    let tree = gitIn(p.dir, ["log", "-1", "--format=%T", commit]).strip()
+    doAssert isAbsent(p, tree)
+    discard gitIn(p.dir, ["config", "testCertificatesScope.s.path", "src"])
+    (remote, seed, p, commit, tree)
+
+  test "a_tree_zero_clone_still_carries_the_certificate_of_a_commits_own_tree":
+    # The unscoped note is what a gateway reads. Not telling a scope must not
+    # cost it: and with that to carry a fetch is allowed, so the scoped tree of
+    # the same commit is found and published as well.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (_, seed, p, commit, tree) = treeZeroClone(scratch)
+    let scope = DeclaredScope(names: @["s"], paths: @["src"])
+    let scoped = scopedTrees(seed.dir, 40, [tree], [scope]).trees[tree][0]
+    certify(p, tree)
+    certify(p, scoped, "t-scoped")
+    let target = scratch / "target.git"
+    discard gitIn(scratch, ["init", "-q", "--bare", target])
+    let run = hookDirect(p, pushLine(commit, zeros()), [target, target])
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "could not read trees for the declared scopes" in run.errors
+    check noteKeys(target) == toHashSet([tree, scoped])
+
+  test "a_tree_zero_clone_stops_at_the_budget_reading_trees_for_what_it_carries":
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (_, _, p, commit, tree) = treeZeroClone(scratch)
+    certify(p, tree)
+    let target = scratch / "target.git"
+    discard gitIn(scratch, ["init", "-q", "--bare", target])
+    let stall = stallPromisor(p)
+    let started = getMonoTime()
+    let run = hookDirect(p, pushLine(commit, zeros()), [target, target], stall)
+    let took = millisSince(started)
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "certificates were NOT fully propagated" in run.errors
+    check took < WithinBudgetMs
+    check noteKeys(target).len == 0
+
+  test "the_remedy_the_warning_names_carries_a_certificate_for_a_scope":
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (_, seed, p, commit, tree) = treeZeroClone(scratch)
+    let scope = DeclaredScope(names: @["s"], paths: @["src"])
+    let scoped = scopedTrees(seed.dir, 40, [tree], [scope]).trees[tree][0]
+    certify(p, scoped, "t-scoped")
+    let target = scratch / "target.git"
+    discard gitIn(scratch, ["init", "-q", "--bare", target])
+    let run = hookDirect(p, pushLine(commit, zeros()), [target, target])
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "notes publish" in run.errors
+    check noteKeys(target).len == 0
+    let published = tc(p, ["notes", "publish", commit])
+    checkpoint published.errors
+    check published.exitCode == 0
+    let pushed = tc(p, ["notes", "push", target])
+    checkpoint pushed.errors
+    check pushed.exitCode == 0
+    check noteKeys(target) == toHashSet([scoped])
+
+  proc withAbsentNote(
+      scratch: string, certifyTree = true
+  ): tuple[remote: string, seed, p: Clone, mine, tree: string] =
+    ## A partial clone holding the remote's notes ref but not the blob of the
+    ## note on ``tree``, with (``certifyTree``) its own certificate for that
+    ## tree, and a new commit of it to push.
+    let (remote, seed) = seedRemote(scratch)
+    let p = newPartialClone(scratch, remote, "partial", "blob:none")
+    let main = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+    let tree = treeOf(p.dir, main)
+    certify(seed, tree, "t-seed")
+    check tc(seed, ["notes", "publish", "HEAD"]).exitCode == 0
+    check tc(seed, ["notes", "push", "origin"]).exitCode == 0
+    discard gitIn(p.dir, ["fetch", "-q", "origin", "+" & Ref & ":" & Ref])
+    let note = gitIn(p.dir, ["rev-parse", Ref & ":" & tree]).strip()
+    doAssert isAbsent(p, note)
+    if certifyTree:
+      certify(p, tree, "t-partial")
+    (remote, seed, p, commitOn(p, tree, main), tree)
+
+  test "a_note_the_clone_lacks_is_fetched_when_the_promisor_answers":
+    # The lazy fetch the hook must keep: a note is added to, never overwritten.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, _, p, mine, tree) = withAbsentNote(scratch)
+    let run = hookDirect(p, pushLine(mine, zeros()), [remote, remote])
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "warning" notin run.errors
+    check noteBlob(remote, tree).splitNote().len == 2
+
+  test "a_note_the_clone_lacks_stays_within_the_budget_when_the_promisor_stalls":
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, _, p, mine, tree) = withAbsentNote(scratch)
+    let before = gitIn(remote, ["rev-parse", Ref]).strip()
+    let localBefore = gitIn(p.dir, ["rev-parse", Ref]).strip()
+    let stall = stallPromisor(p)
+    let started = getMonoTime()
+    let run = hookDirect(p, pushLine(mine, zeros()), [remote, remote], stall)
+    let took = millisSince(started)
+    checkpoint run.errors
+    check run.exitCode == 0
+    check "cannot read note blob" in run.errors
+    check "certificates were NOT fully propagated" in run.errors
+    check took < WithinBudgetMs
+    # Nothing was overwritten, here or there, and no work ref was left behind.
+    check gitIn(remote, ["rev-parse", Ref]).strip() == before
+    check gitIn(p.dir, ["rev-parse", Ref]).strip() == localBefore
+    check gitIn(p.dir, ["for-each-ref", "refs/test-certificates/"]).len == 0
+    check noteBlob(remote, tree).splitNote().len == 1
+
+  test "the_merge_after_a_lost_race_stays_within_the_budget_when_the_promisor_stalls":
+    # The notes go to a second remote that answers, whose notes moved. Merging
+    # needs the note this clone lacks, which only the stalled promisor can
+    # give: that read is inside the push's budget too.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let (remote, seed, p, mine, tree) = withAbsentNote(scratch, certifyTree = false)
+    let second = scratch / "second.git"
+    discard gitIn(scratch, ["clone", "-q", "--bare", remote, second])
+    discard gitIn(second, ["fetch", "-q", remote, "+" & Ref & ":" & Ref])
+    certify(seed, tree, "t-moved-on")
+    check tc(seed, ["notes", "publish", "HEAD"]).exitCode == 0
+    check push(seed, "-q", second, Ref & ":" & Ref).exitCode == 0
+    discard gitIn(p.dir, ["remote", "add", "second", second])
+    # Something this clone can publish without reading the absent note.
+    let newTreeOid = newTree(p, "m", "new\n")
+    let newCommit = commitOn(p, newTreeOid, mine)
+    certify(p, newTreeOid)
+    let stall = stallPromisor(p)
+    let started = getMonoTime()
+    let run = hookDirect(
+      p,
+      "refs/heads/z " & newCommit & " refs/heads/z " & zeros() & "\n",
+      ["second", second],
+      stall,
+    )
+    let took = millisSince(started)
+    checkpoint run.errors
+    check run.exitCode == 0
+    # The merge was reached, so the remote was seen to have moved without
+    # fetching what it moved to, and it stopped at the note.
+    check "cannot read note blob" in run.errors
+    check "certificates were NOT fully propagated" in run.errors
+    check took < WithinBudgetMs
+
+  test "an_absent_local_object_is_reported_and_a_tag_of_an_absent_blob_is_not":
+    # §4.1 skips what is not a commit. An object that cannot be examined is not
+    # known to be one: skipping it could drop what the push introduces.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let remote = newBareRemote(scratch)
+    let a = newClone(scratch, remote, "a")
+    discard commitFile(a, "f", "one\n")
+    let absent = repeat('1', 40)
+    proc tagOf(kind: string): string =
+      gitIn(
+        a.dir,
+        ["hash-object", "-t", "tag", "-w", "--stdin"],
+        input =
+          "object " & absent & "\ntype " & kind &
+          "\ntag t\ntagger T <t@example.invalid> 0 +0000\n\nm\n",
+      )
+        .strip()
+
+    let lost = hookDirect(a, pushLine(absent, zeros()))
+    checkpoint lost.errors
+    check lost.exitCode == 0
+    check "cannot be told" in lost.errors
+    check "certificates were NOT fully propagated" in lost.errors
+
+    let ofCommit = hookDirect(a, pushLine(tagOf("commit"), zeros()))
+    checkpoint ofCommit.errors
+    check ofCommit.exitCode == 0
+    check "cannot be told" in ofCommit.errors
+
+    let outer = gitIn(
+        a.dir,
+        ["hash-object", "-t", "tag", "-w", "--stdin"],
+        input =
+          "object " & tagOf("commit") &
+          "\ntype tag\ntag o\ntagger T <t@example.invalid> 0 +0000\n\nm\n",
+      )
+      .strip()
+    check "cannot be told" in hookDirect(a, pushLine(outer, zeros())).errors
+
+    let ofBlob = hookDirect(a, pushLine(tagOf("blob"), zeros()))
+    checkpoint ofBlob.errors
+    check ofBlob.exitCode == 0
+    check "warning" notin ofBlob.errors
+
+suite "hook pre-push, the git it runs":
+  # A real git behind every wrapper, and real clones: the only thing a wrapper
+  # adds is what a real git cannot be made to do on demand (being another git,
+  # ignoring a variable, stalling at one chosen command). See `gitWrapper`.
+  setup:
+    let gitConfig = getTempDir() / ("t-hook-wrapper-config-" & $getCurrentProcessId())
+    writeFile(gitConfig, "[user]\n\tname = T\n\temail = t@example.invalid\n")
+    putEnv("GIT_CONFIG_GLOBAL", gitConfig)
+    putEnv("GIT_CONFIG_NOSYSTEM", "1")
+
+  teardown:
+    delEnv("GIT_CONFIG_GLOBAL")
+    delEnv("GIT_CONFIG_NOSYSTEM")
+    removeFile(gitConfig)
+
+  when not defined(windows):
+    test "the_git_a_caller_names_runs_every_command_of_the_hook":
+      # What a program embedding the library relies on (`PushOptions.gitExe`):
+      # the `git` first on PATH must never run, in the deciding stage or after
+      # it. Every stage is reached: a tag of a tree, a scope, a publish, a push.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let remote = newBareRemote(scratch)
+      let a = newClone(scratch, remote, "a")
+      createDir(a.dir / "src")
+      let tree = commitFile(a, "src/f", "one\n")
+      let tip = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+      discard gitIn(a.dir, ["config", "testCertificatesScope.s.path", "src"])
+      certify(a, tree)
+      let tagged = gitIn(
+          a.dir,
+          ["hash-object", "-t", "tag", "-w", "--stdin"],
+          input =
+            "object " & tree &
+            "\ntype tree\ntag t\ntagger T <t@example.invalid> 0 +0000\n\nm\n",
+        )
+        .strip()
+
+      let named = scratch / "named.log"
+      let wrongLog = scratch / "wrong.log"
+      let wrongDir = scratch / "wrong-bin"
+      createDir(wrongDir)
+      let real = findExe("git")
+      discard gitWrapper(wrongDir / "git", real, "printf '%s\\n' \"$*\" >> " & wrongLog)
+      var options = defaultHookOptions()
+      options.push.gitExe =
+        gitWrapper(scratch / "named-git", real, "printf '%s\\n' \"$*\" >> " & named)
+
+      let path = getEnv("PATH")
+      putEnv("PATH", wrongDir & $PathSep & path)
+      let report = prePushHook(
+        a.dir,
+        "",
+        remote,
+        "refs/heads/main " & tip & " refs/heads/main " & zeros() & "\n" & "refs/tags/t " &
+          tagged & " refs/tags/t " & zeros() & "\n",
+        StoreRoots(user: a.store),
+        options,
+      )
+      putEnv("PATH", path)
+      checkpoint report.problems.join("\n")
+      check report.propagated
+      check report.pushRan
+      check noteKeys(remote) == toHashSet([tree])
+      # The wrong git never ran, and the named one ran each stage's commands.
+      check not fileExists(wrongLog)
+      let calls = readFile(named).splitLines()
+      for command in [
+        "rev-parse --verify --quiet", "cat-file -t", "remote", "config -z",
+        "rev-list --format=%T", "cat-file --batch", "ls-tree -r", "notes --ref", "push ",
+      ]:
+        checkpoint command
+        check calls.anyIt(command in it)
+
+    test "a_commit_whose_lookup_failed_is_reported_and_not_skipped_as_no_commit":
+      # §4.1 skips what is not a commit. A commit whose lookup failed for any
+      # other reason (a lookup stopped by the deadline, while the next command
+      # got through) must not read as one, or its history would be dropped.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let remote = newBareRemote(scratch)
+      let a = newClone(scratch, remote, "a")
+      let tree = commitFile(a, "f", "one\n")
+      let tip = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+      certify(a, tree)
+      var options = defaultHookOptions()
+      options.push.gitExe = gitWrapper(
+        scratch / "failing-git",
+        findExe("git"),
+        "case \"$*\" in *\"^{commit}\"*) exit 1;; esac",
+      )
+      let report = prePushHook(
+        a.dir, "", remote, pushLine(tip, zeros()), StoreRoots(user: a.store), options
+      )
+      check report.skipped.len == 0
+      check not report.propagated
+      check report.problems.anyIt("cannot be told" in it)
+
+    test "the_work_ref_is_deleted_when_the_budget_runs_out_while_it_is_in_use":
+      # `NotesRepo.dropWorkRef` is outside the deadline on purpose: the command
+      # the deadline just stopped is why it runs. The stall is at `notes add`,
+      # the one command that holds the work ref, and the recording made there
+      # shows the ref really existed, so its absence afterwards is a deletion.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let remote = newBareRemote(scratch)
+      let a = newClone(scratch, remote, "a")
+      let first = commitFile(a, "f", "one\n")
+      certify(a, first)
+      check tc(a, ["notes", "publish", "HEAD"]).exitCode == 0
+      let tree = commitFile(a, "f", "two\n")
+      let tip = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+      certify(a, tree, "t-second")
+      let before = gitIn(a.dir, ["rev-parse", Ref]).strip()
+      let seen = scratch / "seen"
+      let real = findExe("git")
+      var options = defaultHookOptions()
+      options.push.timeoutMs = 2000
+      options.push.gitExe = gitWrapper(
+        scratch / "stalling-git",
+        real,
+        "case \"$1\" in notes) " & quoteShell(real) & " for-each-ref " & WorkRefPrefix &
+          " > " & quoteShell(seen) & "; exec sleep " & $StallSeconds & ";; esac",
+      )
+      let started = getMonoTime()
+      let report = prePushHook(
+        a.dir, "", remote, pushLine(tip, zeros()), StoreRoots(user: a.store), options
+      )
+      let took = millisSince(started)
+      checkpoint report.problems.join("\n")
+      check took < WithinBudgetMs
+      check not report.propagated
+      check not report.pushRan
+      check WorkRefPrefix in readFile(seen)
+      check gitIn(a.dir, ["for-each-ref", WorkRefPrefix]).len == 0
+      check gitIn(a.dir, ["rev-parse", Ref]).strip() == before
+
+    proc ignoringLazyFetchVariable(scratch: string): HookOptions =
+      ## A git that behaves as one too old to know ``GIT_NO_LAZY_FETCH``
+      ## (measured: 2.38.5), whatever the git on this host is.
+      result = defaultHookOptions()
+      result.push.timeoutMs = 2000
+      result.push.gitExe =
+        gitWrapper(scratch / "old-git", findExe("git"), "unset GIT_NO_LAZY_FETCH")
+
+    proc stalled(c: Clone) =
+      discard gitIn(c.dir, ["config", "protocol.ext.allow", "always"])
+      discard
+        gitIn(c.dir, ["remote", "set-url", "origin", "ext::sleep " & $StallSeconds])
+
+    test "a_git_that_ignores_the_variable_is_stopped_at_a_remote_object_it_lacks":
+      # The lookup makes the lazy fetch, and only the deadline ends it. That
+      # spends the budget, so the hook says so, and the push goes on.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let (remote, seed) = seedRemote(scratch)
+      let p = newPartialClone(scratch, remote, "partial", "blob:none")
+      let main = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+      discard commitFile(seed, "g", "moved on\n")
+      check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+      let moved = gitIn(seed.dir, ["rev-parse", "HEAD"]).strip()
+      let mine = commitOn(p, newTree(p, "m", "mine\n"), main)
+      stalled(p)
+      let started = getMonoTime()
+      let report = prePushHook(
+        p.dir,
+        "origin",
+        "origin",
+        pushLine(mine, moved),
+        StoreRoots(user: p.store),
+        ignoringLazyFetchVariable(scratch),
+      )
+      let took = millisSince(started)
+      checkpoint report.problems.join("\n")
+      check took < WithinBudgetMs
+      check not report.pushRan
+      check report.problems.anyIt("time budget" in it)
+
+    test "the_budget_is_one_when_the_deciding_stage_consumes_it":
+      # The lookup above used to have a budget of its own: the certificates then
+      # went on and were published and pushed under a second one, twice what
+      # the user was told. The push goes to an answering URL, so only the
+      # budget can stop it.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let (remote, seed) = seedRemote(scratch)
+      let p = newPartialClone(scratch, remote, "partial", "blob:none")
+      let main = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+      discard commitFile(seed, "g", "moved on\n")
+      check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+      let moved = gitIn(seed.dir, ["rev-parse", "HEAD"]).strip()
+      let tree = newTree(p, "m", "mine\n")
+      let mine = commitOn(p, tree, main)
+      certify(p, tree)
+      stalled(p)
+      let started = getMonoTime()
+      let report = prePushHook(
+        p.dir,
+        "",
+        remote,
+        pushLine(mine, moved),
+        StoreRoots(user: p.store),
+        ignoringLazyFetchVariable(scratch),
+      )
+      let took = millisSince(started)
+      checkpoint report.problems.join("\n")
+      check took < WithinBudgetMs
+      check not report.propagated
+      check not report.publishRan
+      check not report.pushRan
+      check report.problems.anyIt("time budget" in it)
+      check noteKeys(remote).len == 0
+
+    test "what_the_deciding_stage_spent_is_not_given_back_to_the_publish":
+      # Deciding finishes in time, and spends most of the budget: a slow command
+      # that still answers. The publish then has what is left and no more, so a
+      # command that would have fitted a second budget is stopped.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let remote = newBareRemote(scratch)
+      let a = newClone(scratch, remote, "a")
+      let tree = commitFile(a, "f", "one\n")
+      let tip = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+      certify(a, tree)
+      var options = defaultHookOptions()
+      options.push.timeoutMs = 2000
+      options.push.gitExe = gitWrapper(
+        scratch / "slow-git",
+        findExe("git"),
+        "case \"$1 $2\" in \"rev-list --format=%T\") sleep 1.5;; notes*) sleep 1;; esac",
+      )
+      let report = prePushHook(
+        a.dir, "", remote, pushLine(tip, zeros()), StoreRoots(user: a.store), options
+      )
+      checkpoint report.problems.join("\n")
+      check not report.propagated
+      check not (report.publishRan and report.published.ok)
+      check not report.pushRan
+      check noteKeys(remote).len == 0
+
+    test "a_git_that_ignores_the_variable_is_stopped_at_a_tree_it_lacks":
+      # The tree read of a declared scope in a tree:0 clone: only the deadline
+      # ends it, because this git makes the fetch the variable forbids.
+      let scratch = scratchDir()
+      defer:
+        cleanup(scratch)
+      let (remote, seed) = seedRemote(scratch)
+      let p = newPartialClone(scratch, remote, "partial", "tree:0")
+      discard commitFile(seed, "g", "moved on\n")
+      check push(seed, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+      discard gitIn(p.dir, ["fetch", "-q", "origin"])
+      let fetched = gitIn(p.dir, ["rev-parse", "origin/main"]).strip()
+      let tree = gitIn(p.dir, ["log", "-1", "--format=%T", fetched]).strip()
+      check isAbsent(p, tree)
+      discard gitIn(p.dir, ["config", "testCertificatesScope.s.path", "src"])
+      certify(p, repeat('a', 40)) # The store holds something, not for this tree.
+      stalled(p)
+      let started = getMonoTime()
+      let report = prePushHook(
+        p.dir,
+        "",
+        remote,
+        pushLine(fetched, zeros()),
+        StoreRoots(user: p.store),
+        ignoringLazyFetchVariable(scratch),
+      )
+      let took = millisSince(started)
+      checkpoint report.problems.join("\n")
+      check took < WithinBudgetMs
+      check not report.propagated
+      check not report.pushRan
+
+suite "introducedCommits":
+  test "introduced_commits_is_the_set_the_hook_publishes_for":
+    # The hook's own count is the control: every row of §4.2's table a caller can
+    # ask about, answered by the export, against what the hook then considers.
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let remote = newBareRemote(scratch)
+    let a = newClone(scratch, remote, "a")
+    discard commitFile(a, "f", "one\n")
+    check push(a, "-q", "origin", "HEAD:refs/heads/main").exitCode == 0
+    let published = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+    discard commitFile(a, "f", "two\n")
+    let middle = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+    discard commitFile(a, "f", "three\n")
+    let tip = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+    let unknown = repeat('7', 40)
+
+    proc asks(input: string, name = "origin"): seq[string] =
+      let answer = introducedCommits(a.dir, name, input)
+      checkpoint answer.problems.join("; ")
+      check answer.ok
+      answer.commits
+
+    proc hookCount(input: string, name = "origin"): int =
+      # Run in-process with an empty store: it decides, and carries nothing.
+      prePushHook(a.dir, name, name, input, nativeRoots()).introducedCount
+
+    let cases = [
+      # An existing branch: <remote object>..L, newest first.
+      (pushLine(tip, published), "origin", @[tip, middle]),
+      # A new branch: what no remote-tracking ref reaches.
+      (pushLine(tip, zeros()), "origin", @[tip, middle]),
+      # A remote object this clone never fetched: the same.
+      (pushLine(tip, unknown), "origin", @[tip, middle]),
+      # A new branch at what a remote-tracking ref reaches: nothing.
+      (pushLine(published, zeros()), "origin", newSeq[string]()),
+      # A URL has no remote-tracking refs: the whole history.
+      (pushLine(tip, zeros()), remote, @[tip, middle, published]),
+      # Another entry's remote object is on the remote too.
+      (
+        pushLine(tip, zeros()) & "refs/heads/y " & middle & " refs/heads/y " & middle &
+          "\n",
+        remote,
+        @[tip],
+      ),
+    ]
+    for (input, name, expected) in cases:
+      checkpoint input
+      check asks(input, name) == expected
+      check hookCount(input, name) == expected.len
+
+    # Left alone, as the hook leaves them.
+    check asks("(delete) " & zeros() & " refs/heads/x " & tip & "\n").len == 0
+    check asks("refs/notes/x " & tip & " refs/notes/x " & zeros() & "\n").len == 0
+
+  test "introduced_commits_reports_what_it_cannot_tell":
+    let scratch = scratchDir()
+    defer:
+      cleanup(scratch)
+    let remote = newBareRemote(scratch)
+    let a = newClone(scratch, remote, "a")
+    discard commitFile(a, "f", "one\n")
+    let tip = gitIn(a.dir, ["rev-parse", "HEAD"]).strip()
+
+    # An input line that cannot be read is not "introduces nothing".
+    let garbled = introducedCommits(a.dir, "origin", "garbage\n")
+    check not garbled.ok
+    check garbled.problems.len == 1
+
+    # Nor is a repository that cannot be asked, and it does not raise.
+    let elsewhere = introducedCommits(
+      scratch / "no-such-repository", "origin", pushLine(tip, zeros())
+    )
+    check not elsewhere.ok
+    check elsewhere.commits.len == 0

@@ -29,6 +29,7 @@ them by section.
 | `scopes`          | The scopes a repository declares (Tooling §3.1) and the scoped trees of many trees at once: a batched tree walk finds the entries at each scope path, and each distinct in-scope content gets one scoped tree by `content_state`'s recipe. `pruneProtection`: HEAD's ids for prune, declared scopes included. |
 | `notes`           | The notes carrier (Transport §3, Tooling §3): `publish`, `import`, `push`, `fetch`, the notes ref and its configuration, the union merge of two notes commits.                                                                                                                                                |
 | `hook`            | The `pre-push` hook body (Tooling §4): git's hook input, the commits a push introduces, publish (declared scopes included) and push with hooks off and a finite time budget; `hook install`.                                                                                                                  |
+| `version`         | The package version (`Version`), the value the nimble file declares, so the code reads nothing outside `src/`.                                                                                                                                                                                                |
 | `cli`             | The command line as a library procedure (`runCli`); `src/test_certificates_cli.nim` is the three-line executable.                                                                                                                                                                                             |
 
 Every operation returns a result object carrying its error; nothing raises to
@@ -252,6 +253,25 @@ remote) that survived the stop could hold them open. A process that had
 already exited when the time ran out keeps its own answer. The hook's
 budget is always finite (Tooling §4.3): `prePushHook` replaces a non-positive
 one with `DefaultHookTimeoutMs`.
+
+Partial clones are where a command that looks local reaches the network: git
+fetches an absent object from the promisor remote, inside `rev-parse`,
+`cat-file`, `write-tree` or `notes add`, with no limit of its own. The hook has
+two classes of command, and every git it spawns is in one of them. While it
+decides what a push introduces and whether any of it is certified, it cannot
+fetch (`git.NoLazyFetch`, the `GIT_NO_LAZY_FETCH` variable, which reaches a child
+through the same environment on POSIX and on Windows): §4.3 allows no network
+operation with nothing to carry, and an absent remote object is the input §4.2
+names. Scoped trees use `write-tree --missing-ok`, because the plain form fetches
+every in-scope blob. A tree the clone lacks stops the scoped trees alone: each
+commit's own tree still decides, and the reason is reported, because Tooling
+§4.3 allows no fetch to find out whether a scope is certified. Once there is something to carry, a note the clone lacks
+must be read rather than overwritten. A git that ignores the variable can fetch
+in any of these commands, so one deadline, started when the hook starts, limits
+all of them (`GitContext.deadline`, `NotesRepo.deadline`). It costs a walk of a
+very long history that outlasts the budget, which is reported like any other
+expiry.
+Deleting a private ref afterwards is outside the deadline and cannot fetch.
 
 - **POSIX.** A timed child starts a session of its own (`setsid` between
   `fork` and `execve`), so its pid is the id of a process group holding it

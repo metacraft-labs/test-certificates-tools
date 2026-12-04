@@ -55,6 +55,17 @@
 ## always finite) so an unresponsive remote cannot hold the user's push. With no
 ## certificates to carry, no network operation is made at all.
 ##
+## **Partial clones** (Tooling §4.3). In a partial clone git fetches an object
+## it lacks from the promisor remote, from inside commands that look local, and
+## nothing about those commands limits the time that takes. Deciding what a push
+## introduces, and whether any of it has certificates, therefore runs every
+## command with ``git.NoLazyFetch``: with nothing to carry there is no network
+## operation at all, and a remote object the clone lacks is simply absent, as
+## §4.2 expects. Only once there are certificates to carry may a lazy fetch run,
+## to read a note the clone lacks or the trees of a declared scope. A git too old to know the variable can fetch
+## in any of these commands, so every command of the hook, deciding included,
+## runs under one deadline.
+##
 ## **Never failing.** ``prePushHook`` returns a report; nothing in it is a
 ## reason to refuse the push. ``propagated`` false with ``problems`` says
 ## certificates did not travel: the receiving gate decides what that means
@@ -100,7 +111,8 @@ type
     push*: PushOptions
       ## For the notes push. ``runHooks`` is always forced off, and a
       ## ``timeoutMs`` that is not positive is replaced by
-      ## ``DefaultHookTimeoutMs``: the budget is always finite.
+      ## ``DefaultHookTimeoutMs``: the budget is always finite. ``gitExe`` is
+      ## the git of the whole hook, not only of its push.
     batchTrees*: int
       ## How many distinct introduced trees are held at once while their
       ## scoped trees are computed; 0 means ``DefaultHookBatchTrees``. It
@@ -165,19 +177,150 @@ proc parsePrePushInput*(text: string): PrePushInput =
       remoteOid: fields[3],
     )
 
-proc isConfiguredRemote(dir, name: string): bool =
+proc isConfiguredRemote(context: GitContext, dir, name: string): bool =
   if name.len == 0:
     return false
-  let listed = git(dir, ["remote"])
+  let listed = git(context, dir, ["remote"])
   listed.ok and name in listed.stdout.splitLines()
 
-proc peeledCommit(dir, oid: string): string =
-  ## The commit ``oid`` is or peels to; "" when it is not one or is absent.
-  let run = gitRun(dir, ["rev-parse", "--verify", "--quiet", oid & "^{commit}"])
+proc peeledCommit(context: GitContext, dir, oid: string): string =
+  ## The commit ``oid`` is or peels to; "" when it is not one or is absent from
+  ## this repository, which never fetches it. ``context`` has the deadline for a
+  ## git too old to know ``NoLazyFetch``: a lookup is otherwise instant, and one
+  ## the deadline stops is the answer "absent" (§4.2's table).
+  let run =
+    gitRun(context, dir, ["rev-parse", "--verify", "--quiet", oid & "^{commit}"])
   if run.started and run.exitCode == 0:
     singleLine(run.stdout)
   else:
     ""
+
+proc whyNotPeelable(context: GitContext, dir, oid: string): string =
+  ## ``oid`` did not peel to a commit: "" when that is because it is not one
+  ## (§4.1 skips it), and otherwise why that cannot be told, because the object
+  ## or what it tags is absent here. Skipping that entry silently could drop
+  ## commits the push introduces. A tag's header states what it tags, so a tag
+  ## of a blob the clone lacks is still known not to be a commit.
+  const MaxTagChain = 32
+  var at = oid
+  for _ in 1 .. MaxTagChain:
+    if context.deadline.expired:
+      return "the time budget ran out before " & at & " could be examined"
+    let kind = git(context, dir, ["cat-file", "-t", at])
+    if not kind.ok:
+      return at & " is not in this repository"
+    case singleLine(kind.stdout)
+    of "tag":
+      discard
+    of "tree", "blob":
+      return ""
+    else:
+      # It is a commit, so the lookup that failed did not fail for the reason
+      # §4.1 skips an entry for, and skipping it would drop what it introduces.
+      return at & " is a commit that could not be looked up"
+    let tag = git(context, dir, ["cat-file", "tag", at])
+    if not tag.ok:
+      return at & " cannot be read: " & tag.failure
+    var target, targetType: string
+    for line in tag.stdout.splitLines():
+      if line.len == 0:
+        break # The headers end at the first empty line.
+      if line.startsWith("object "):
+        target = line["object ".len ..^ 1]
+      elif line.startsWith("type "):
+        targetType = line["type ".len ..^ 1]
+    case targetType
+    of "tree", "blob":
+      return ""
+    of "commit":
+      return "the commit " & target & " that it tags is not in this repository"
+    of "tag":
+      at = target
+    else:
+      return "the tag " & at & " cannot be parsed"
+  "its chain of tags is longer than " & $MaxTagChain
+
+type
+  IntroducedRange = object ## One pushed ref's commits, as ``rev-list`` arguments.
+    pushed: PushedRef
+    revisions: seq[string] ## For ``--stdin``: the local commit and exclusions.
+    options: seq[string] ## The remote-tracking refs, when they bound this ref.
+
+  IntroducedPlan = object
+    ranges: seq[IntroducedRange]
+    skipped: seq[string]
+    problems: seq[string]
+
+proc planIntroduced(
+    context: GitContext, dir, remoteName: string, parsed: PrePushInput
+): IntroducedPlan =
+  ## Tooling §4.2 as ``rev-list`` arguments: what each entry of a push introduces,
+  ## and what is left alone. The one place that says so, for ``prePushHook``, which
+  ## streams the commits, and ``introducedCommits``, which returns them.
+  # Which refs count, and what the remote is known to have.
+  var considered: seq[(PushedRef, string)] # The ref and its local commit.
+  var onRemote: seq[string] # Remote objects this repository has.
+  var remoteCommit = initTable[string, string]()
+    # Each remote object's commit, "" when absent: looked up once, so that the
+    # two uses of the answer below cannot disagree.
+  for r in parsed.refs:
+    if not r.remoteOid.isZero and r.remoteOid notin remoteCommit:
+      let have = peeledCommit(context, dir, r.remoteOid)
+      remoteCommit[r.remoteOid] = have
+      if have.len > 0:
+        onRemote.add have
+  for r in parsed.refs:
+    if r.localOid.isZero:
+      result.skipped.add r.remoteRef & ": a deletion"
+      continue
+    if r.localRef.startsWith(NotesRefPrefix) or r.remoteRef.startsWith(NotesRefPrefix):
+      result.skipped.add r.remoteRef & ": a notes ref, pushed as it is"
+      continue
+    let local = peeledCommit(context, dir, r.localOid)
+    if local.len == 0:
+      let why = whyNotPeelable(context, dir, r.localOid)
+      if why.len > 0:
+        result.problems.add "what the push to " & r.remoteRef &
+          " introduces cannot be told: " & why
+      else:
+        result.skipped.add r.remoteRef & ": " & r.localOid & " is not a commit"
+      continue
+    considered.add (r, local)
+  if considered.len == 0:
+    return
+
+  # `--remotes=<name>` is a glob over refs/remotes/; a name that would
+  # read as a pattern is not used as one.
+  let tracked =
+    if isConfiguredRemote(context, dir, remoteName) and
+        not remoteName.contains({'*', '?', '[', '\\'}):
+      @["--not", "--remotes=" & remoteName]
+    else:
+      @[]
+  # The refs whose remote object this repository lacks are bounded by the
+  # remote-tracking refs as well. They come after the others, so that each
+  # ref can exclude every earlier ref's commits outright (an earlier ref's
+  # exclusions are then always a subset of its own) and no commit is listed
+  # twice — without remembering the commits already seen, which for a push
+  # to a URL would be the whole history.
+  var earlier: seq[string]
+  for wantTracked in [false, true]:
+    for (r, local) in considered:
+      let remoteHas = remoteCommit.getOrDefault(r.remoteOid)
+      let usesTracked = remoteHas.len == 0 and tracked.len > 0
+      if usesTracked != wantTracked:
+        continue
+      # `onRemote` holds this ref's own remote object when this repository
+      # has it, so the range is then `<remote>..<local>`.
+      var span = IntroducedRange(pushed: r, revisions: @[local])
+      for o in onRemote:
+        span.revisions.add "^" & o
+      for e in earlier:
+        span.revisions.add "^" & e
+      if usesTracked:
+        span.options = tracked
+      result.ranges.add span
+      earlier.add local
 
 proc storedDigests(
     roots: StoreRoots, algorithm: ContentAlgorithm
@@ -206,6 +349,7 @@ type Selection = ref object
   ## (``prePushHook``). What it holds is bounded by the trees that have
   ## certificates and by one batch, never by the history.
   dir: string
+  context: GitContext ## How every command of the deciding stage runs.
   hexLen: int
   batchTrees: int
   scopes: seq[DeclaredScope]
@@ -215,6 +359,9 @@ type Selection = ref object
   certified: seq[string]
   count: int ## Introduced commits seen.
   problem: string ## Why selection stopped; "" while it goes on.
+  scopesProblem: string
+    ## Why scoped trees could not be computed; selection then goes on with each
+    ## commit's own tree alone.
   partial: string ## An output line not yet complete.
   commit: string ## The commit whose tree line comes next.
 
@@ -239,10 +386,19 @@ proc flush(s: Selection): bool =
   var trees: seq[string]
   for tree in s.batch.keys:
     trees.add tree
-  let scoped = scopedTrees(s.dir, s.hexLen, trees, s.scopes)
+  let scoped = scopedTrees(s.dir, s.hexLen, trees, s.scopes, s.context)
   if not scoped.ok:
-    s.problem = scoped.problem
-    return false
+    if s.context.deadline.expired:
+      s.problem = scoped.problem
+      return false
+    # Whether a commit's own tree is certified can be told without its scoped
+    # trees, so its certificates still travel.
+    s.scopesProblem = scoped.problem
+    s.scopes = @[]
+    for tree, commit in s.batch:
+      s.choose(tree, commit, [])
+    s.batch.clear()
+    return true
   for tree, commit in s.batch:
     s.choose(tree, commit, scoped.trees[tree])
   s.batch.clear()
@@ -296,6 +452,7 @@ proc listInto(
   let sink: OutputSink = proc(data: openArray[char]): bool =
     s.feed(data)
   let run = gitRun(
+    s.context,
     s.dir,
     @["rev-list", "--format=%T", "--stdin"] & @options,
     input = revisionLines(revisions),
@@ -310,6 +467,48 @@ proc listInto(
       false, "`git rev-list` failed (exit " & $run.exitCode & "): " & run.stderr.strip()
     )
   (true, "")
+
+type IntroducedCommits* = object ## ``introducedCommits``'s answer.
+  ok*: bool ## False: at least one entry could not be told; see ``problems``.
+  commits*: seq[string]
+    ## The commits the push introduces (Tooling §4.2), each once, as ``rev-list``
+    ## orders them within an entry: newest first.
+  problems*: seq[string]
+
+proc introducedCommits*(
+    dir, remoteName, input: string, options = defaultHookOptions()
+): IntroducedCommits =
+  ## The commits a push with this ``pre-push`` input would introduce (Tooling §4.2):
+  ## what ``prePushHook`` considers, for a caller that has to decide something
+  ## about them before the push. ``remoteName`` is the hook's first argument.
+  ## Reads this repository only: like the hook, it runs under ``git.NoLazyFetch``
+  ## and within ``options.push.timeoutMs`` (``DefaultHookTimeoutMs`` when that is
+  ## not positive), so an entry that does not finish is reported, not waited for.
+  ## Unlike ``prePushHook`` this holds the commits in memory, and a push to a URL
+  ## considers a ref's whole history.
+  let budgetMs =
+    if options.push.timeoutMs > 0: options.push.timeoutMs else: DefaultHookTimeoutMs
+  let context = GitContext(
+    gitExe: options.push.gitExe, env: @[NoLazyFetch], deadline: deadlineIn(budgetMs)
+  )
+  let parsed = parsePrePushInput(input)
+  let plan = planIntroduced(context, dir, remoteName, parsed)
+  result.problems = parsed.faults & plan.problems
+  for span in plan.ranges:
+    let listed = git(
+      context,
+      dir,
+      @["rev-list", "--stdin"] & span.options,
+      input = revisionLines(span.revisions),
+    )
+    if not listed.ok:
+      result.problems.add "the commits pushed to " & span.pushed.remoteRef &
+        " could not be listed: " & listed.failure
+      continue
+    for line in listed.stdout.splitLines():
+      if line.len > 0:
+        result.commits.add line
+  result.ok = result.problems.len == 0
 
 proc prePushHook*(
     dir, remoteName, remoteUrl, input: string,
@@ -326,7 +525,10 @@ proc prePushHook*(
   result.faults = parsed.faults
   result.propagated = true
 
-  let repo = openNotesRepo(dir)
+  # One git throughout (`PushOptions.gitExe`): a caller that resolved its own
+  # does not get a mixture of it and whichever `git` is first on `PATH`.
+  let gitExe = options.push.gitExe
+  let repo = openNotesRepo(dir, gitExe = gitExe)
   if not repo.ok:
     result.problems.add repo.problem
     result.propagated = false
@@ -337,87 +539,56 @@ proc prePushHook*(
     result.propagated = false
     return
 
-  # Which refs count, and what the remote is known to have.
-  var considered: seq[(PushedRef, string)] # The ref and its local commit.
-  var onRemote: seq[string] # Remote objects this repository has.
-  for r in parsed.refs:
-    if not r.remoteOid.isZero:
-      let have = peeledCommit(dir, r.remoteOid)
-      if have.len > 0:
-        onRemote.add have
-  for r in parsed.refs:
-    if r.localOid.isZero:
-      result.skipped.add r.remoteRef & ": a deletion"
-      continue
-    if r.localRef.startsWith(NotesRefPrefix) or r.remoteRef.startsWith(NotesRefPrefix):
-      result.skipped.add r.remoteRef & ": a notes ref, pushed as it is"
-      continue
-    let local = peeledCommit(dir, r.localOid)
-    if local.len == 0:
-      result.skipped.add r.remoteRef & ": " & r.localOid & " is not a commit"
-      continue
-    considered.add (r, local)
-  if considered.len == 0:
-    return
+  let budgetMs =
+    if options.push.timeoutMs > 0: options.push.timeoutMs else: DefaultHookTimeoutMs
+  # One budget for the whole hook, deciding included, so that what the user
+  # waits for is what the documentation says. Starting a second one for the
+  # publish and the push would allow twice the budget whenever a git that ignores
+  # `NoLazyFetch` had spent the first on a promisor that does not answer. The
+  # price is a walk of a very long history (a push to a URL considers all of
+  # it) that outlasts the budget: reported like any other expiry, and the push
+  # goes on.
+  let budget = deadlineIn(budgetMs)
+  let deciding = GitContext(gitExe: gitExe, env: @[NoLazyFetch], deadline: budget)
 
-  # `--remotes=<name>` is a glob over refs/remotes/; a name that would
-  # read as a pattern is not used as one.
-  let tracked =
-    if isConfiguredRemote(dir, remoteName) and
-        not remoteName.contains({'*', '?', '[', '\\'}):
-      @["--not", "--remotes=" & remoteName]
-    else:
-      @[]
-  # The refs whose remote object this repository lacks are bounded by the
-  # remote-tracking refs as well. They come after the others, so that each
-  # ref can exclude every earlier ref's commits outright (an earlier ref's
-  # exclusions are then always a subset of its own) and no commit is listed
-  # twice — without remembering the commits already seen, which for a push
-  # to a URL would be the whole history.
-  var ordered: seq[(PushedRef, string, bool)]
-    # The ref, its commit, bounded by tracking refs.
-  for wantTracked in [false, true]:
-    for (r, local) in considered:
-      let remoteHas =
-        if r.remoteOid.isZero:
-          ""
-        else:
-          peeledCommit(dir, r.remoteOid)
-      let usesTracked = remoteHas.len == 0 and tracked.len > 0
-      if usesTracked == wantTracked:
-        ordered.add (r, local, usesTracked)
+  let plan = planIntroduced(deciding, dir, remoteName, parsed)
+  result.skipped.add plan.skipped
+  if plan.problems.len > 0:
+    result.problems.add plan.problems
+    result.propagated = false
+  if plan.ranges.len == 0:
+    return
 
   # What deciding needs, read once: the declared scopes (Tooling §3.1; an
   # invalid declaration stops propagation, reported, as `notes publish`
   # stops) and the content directories in the store.
-  let declared = declaredScopes(dir)
+  let declared = declaredScopes(dir, deciding)
   let stored = storedDigests(roots, repo.algorithm)
   let selection = Selection(
     dir: dir,
+    context: deciding,
     hexLen: repo.hexLen,
     batchTrees:
       if options.batchTrees > 0: options.batchTrees else: DefaultHookBatchTrees,
-    scopes: declared.scopes,
+    # With an empty store no tree of any scope can have certificates, so there
+    # is nothing to compute, and nothing to read that a partial clone may lack.
+    scopes:
+      if stored.digests.len > 0:
+        declared.scopes
+      else:
+        @[],
     stored: stored.digests,
   )
   var prepared = false
-  for i, (r, local, usesTracked) in ordered:
-    # `onRemote` holds this ref's own remote object when this repository
-    # has it, so the range is then `<remote>..<local>`.
-    var revisions = @[local]
-    for o in onRemote:
-      revisions.add "^" & o
-    for j in 0 ..< i:
-      revisions.add "^" & ordered[j][1]
-    let listOptions =
-      if usesTracked:
-        tracked
-      else:
-        @[]
+  for span in plan.ranges:
+    let revisions = span.revisions
+    let listOptions = span.options
+    let r = span.pushed
     if not prepared:
       # Only now is it known that there may be something to carry, so a
       # push with nothing to consider reports nothing about the setup.
       let anything = git(
+        deciding,
         dir,
         @["rev-list", "--max-count=1", "--stdin"] & listOptions,
         input = revisionLines(revisions),
@@ -441,7 +612,7 @@ proc prePushHook*(
         return
     let listed = selection.listInto(revisions, listOptions)
     if not listed.ok and selection.problem.len > 0:
-      # Computing scoped trees failed: as before, propagation stops.
+      # The budget ran out computing scoped trees.
       result.introducedCount = selection.count
       result.problems.add selection.problem
       result.propagated = false
@@ -450,6 +621,8 @@ proc prePushHook*(
       result.problems.add "the commits pushed to " & r.remoteRef &
         " could not be listed: " & listed.problem
       result.propagated = false
+      if budget.expired:
+        break
       continue
   if not selection.flush():
     result.introducedCount = selection.count
@@ -458,11 +631,29 @@ proc prePushHook*(
     return
   result.introducedCount = selection.count
   result.certified = selection.certified
+  if selection.scopesProblem.len > 0:
+    # Tooling §4.3: telling whether a scoped tree is certified would take a
+    # fetch, and the hook makes none with nothing known to carry. So certificates
+    # for a declared scope may stay behind, and that is reported, with what to do.
+    result.problems.add selection.scopesProblem &
+      ". A certificate for a declared scope may not have travelled: `test-certificates notes publish <commit>` and then `notes push` may fetch what is missing, and a clone made with `--filter=blob:none` needs no fetch."
+    result.propagated = false
   if result.certified.len == 0:
     return
 
+  # From here there is something to carry, and the network may be used: what
+  # is left of the budget covers the publish (which may have to fetch a note
+  # this clone lacks) and the push alike.
+  template stopWhenOutOfTime(what: string) =
+    if budget.expired:
+      result.problems.add what & ": the time budget of " & $budgetMs & " ms ran out"
+      result.propagated = false
+      return
+
+  stopWhenOutOfTime("the notes were not published")
   result.publishRan = true
-  result.published = publishNotes(dir, roots, result.certified)
+  result.published =
+    publishNotes(dir, roots, result.certified, deadline = budget, gitExe = gitExe)
   result.remarks.add result.published.remarks
   for t in result.published.trees:
     for p in t.searchProblems:
@@ -474,10 +665,10 @@ proc prePushHook*(
     result.propagated = false
     # The certificates already in the local notes ref may still be pushed.
 
+  stopWhenOutOfTime("the notes were not pushed")
   var pushOptions = options.push
   pushOptions.runHooks = false
-  if pushOptions.timeoutMs <= 0:
-    pushOptions.timeoutMs = DefaultHookTimeoutMs
+  pushOptions.timeoutMs = budget.remainingMs
   result.pushRan = true
   result.pushed = pushNotes(dir, result.target, options = pushOptions)
   result.remarks.add result.pushed.remarks
