@@ -535,11 +535,14 @@ proc importHistory(dir: string, count: int, scoped: bool) =
     discard gitIn(dir, ["fast-import", "--quiet"], input = stream)
     i = last + 1
 
-proc hookInProcess(c: Clone, remote, tip: string, batchTrees = 0): HookReport =
+proc hookInProcess(
+    c: Clone, remote, tip: string, batchTrees = 0, timeoutMs = DefaultHookTimeoutMs
+): HookReport =
   ## The hook as a library call, for a push of ``main`` to the URL
-  ## ``remote`` that does not have it.
+  ## ``remote`` that does not have it, within the budget ``timeoutMs``.
   var options = defaultHookOptions()
   options.batchTrees = batchTrees
+  options.push.timeoutMs = timeoutMs
   prePushHook(
     c.dir,
     "",
@@ -614,11 +617,23 @@ suite "hook pre-push, long histories":
     require scopedId.outcome == coComputed
     putIn(a, certificateText(scopedId.id))
     certify(a, treeOf(a.dir, commit(3)))
-    let small = hookInProcess(a, remote, tip, batchTrees = 7)
+    # This test compares two batchings of the same walk; the hook's time
+    # budget is separate behaviour, tested in "hook pre-push, partial clones"
+    # and "hook pre-push, the git it runs". With 7-tree batches the walk spawns
+    # git about 430 times, which took over the 60 s default on CI's macOS
+    # leg (889 of 3,000 commits in 60 s on Windows) against 9-23 s on Linux,
+    # so under the default the verdict depended on how fast the host spawns
+    # git. Each call therefore gets an explicit, still finite budget sized
+    # well above the slowest leg seen.
+    const BatchingBudgetMs = 900_000
+    let small =
+      hookInProcess(a, remote, tip, batchTrees = 7, timeoutMs = BatchingBudgetMs)
     checkpoint small.problems.join("\n")
     check small.introducedCount == Commits
     check small.certified == @[commit(509), commit(3)]
-    let whole = hookInProcess(a, remote, tip, batchTrees = Commits + 1)
+    let whole = hookInProcess(
+      a, remote, tip, batchTrees = Commits + 1, timeoutMs = BatchingBudgetMs
+    )
     check whole.certified == small.certified
     check whole.introducedCount == Commits
 
