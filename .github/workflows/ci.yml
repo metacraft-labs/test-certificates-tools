@@ -12,6 +12,19 @@ on:
 
 # Cancel superseded PR runs only; every other event gets a group unique to its
 # run, so it is never cancelled and never cancels anything.
+# Every input this repository builds from is public (all its flake inputs; it
+# declares no siblings), so setup-dev-env gets no token: from 2027-02-01 it
+# refuses one passed without `repositories:`, the workflow's own token
+# included. Nix fetches the public, locked inputs without a credential.
+permissions:
+  contents: read
+
+# Forks: every job carries a same-repository guard, so by default a pull request from a fork runs
+# no job here and does not reach our runners; the S3 log mirror, where present, runs only on push or
+# on a pull request from this repository. Push and workflow_dispatch runs pass the guard's first
+# clause (the pull_request object is empty on push). Actions are pinned by full commit sha;
+# setup-dev-env 021577a7 runs with no token (its setup-nix installs no Git credential).
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -23,6 +36,7 @@ concurrency:
 
 jobs:
   choose-linux:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     # Public repository: free GitHub-hosted runners unless CI_RUNNER_MODE says
     # otherwise, with the self-hosted capability labels as the fallback.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@cd73eba732b9190499ec78e1e65b0dd784507440
@@ -31,12 +45,14 @@ jobs:
       fallback: '["self-hosted","linux","x64"]'
 
   choose-macos:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@cd73eba732b9190499ec78e1e65b0dd784507440
     with:
       preferred: macos-26
       fallback: '["self-hosted","macos","arm64"]'
 
   choose-linux-arm64:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     # GitHub's free hosted ARM runner for this public repository. The
     # self-hosted `[self-hosted, linux, arm64]` pool is the fallback; it is
     # disabled in the central GARM today (infra central-garm.nix, 2026-10-09),
@@ -47,20 +63,18 @@ jobs:
       fallback: '["self-hosted","linux","arm64"]'
 
   lint:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     needs: choose-linux
     name: Lint
     runs-on: ${{ fromJSON(needs.choose-linux.outputs.runs_on) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@021577a76ba4b2beb7fbffd6916f7d11e903c3be
         with:
           env-flavor: nix
-          # The nix flavor refuses an empty token. Every flake input of this
-          # public repository is public, so the job's own token suffices.
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run lint
         # `shell: bash` selects `-eo pipefail`, without which `| tee` would
@@ -70,14 +84,14 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lint-logs
           path: lint.log
           retention-days: 7
 
       - name: Mirror logs to S3 (non-blocking)
-        if: always()
+        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@ad0535e1305cf59fa2f52dddb1b0cdc6787a0e21
         with:
@@ -90,6 +104,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
   test:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     needs: [choose-linux, choose-macos, choose-linux-arm64]
     name: Test (${{ matrix.slug }})
     runs-on: ${{ matrix.slug == 'macos-arm64' && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.slug == 'linux-x64' && fromJSON(needs.choose-linux.outputs.runs_on) || matrix.slug == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runs-on }}
@@ -105,25 +120,22 @@ jobs:
             runs-on: [self-hosted, macos, arm64]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The conformance test reads the specification's vectors at the commit
       # tests/spec-vectors.pin names, from git's object store, so the clone
       # needs full history rather than a shallow tip.
       - name: Checkout the specification (for its conformance vectors)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/test-certificates-spec
           path: .ci/test-certificates-spec
           fetch-depth: 0
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@021577a76ba4b2beb7fbffd6916f7d11e903c3be
         with:
           env-flavor: nix
-          # The nix flavor refuses an empty token. Every flake input of this
-          # public repository is public, so the job's own token suffices.
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run tests
         shell: bash
@@ -133,14 +145,14 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-${{ matrix.slug }}
           path: test.log
           retention-days: 7
 
       - name: Mirror logs to S3 (non-blocking)
-        if: always()
+        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@ad0535e1305cf59fa2f52dddb1b0cdc6787a0e21
         with:
@@ -153,6 +165,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
   test-windows:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     name: Test (windows-x64)
     # The persistent Windows runners (the ephemeral Windows pool is disabled):
     # `dev-env-ready` because the job uses the shared DIY toolchain those
@@ -163,10 +176,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Checkout the specification (for its conformance vectors)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: metacraft-labs/test-certificates-spec
           path: .ci/test-certificates-spec
@@ -198,13 +211,14 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-logs-windows-x64
           path: test.log
           retention-days: 7
 
   nix-build:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     needs: [choose-linux, choose-macos]
     name: Nix build (${{ matrix.slug }})
     runs-on: ${{ matrix.slug == 'macos-arm64' && fromJSON(needs.choose-macos.outputs.runs_on) || fromJSON(needs.choose-linux.outputs.runs_on) }}
@@ -214,15 +228,12 @@ jobs:
         slug: [linux-x64, macos-arm64]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@021577a76ba4b2beb7fbffd6916f7d11e903c3be
         with:
           env-flavor: nix
-          # The nix flavor refuses an empty token. Every flake input of this
-          # public repository is public, so the job's own token suffices.
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: nix build
         shell: bash
@@ -230,7 +241,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: nix-build-logs-${{ matrix.slug }}
           path: nix-build.log
