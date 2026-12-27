@@ -38,6 +38,7 @@ test: build
     fi
     echo "all test files passed"
 
+# ci-test-audit: covered-by test, which runs every tests/t_*.nim
 # Run one test file: `just test-one t_put`.
 test-one name: build
     TEST_CERTIFICATES_BIN="$PWD/{{ bin }}" nim c -r --hints:off -o:build/tests/{{ name }} tests/{{ name }}.nim
