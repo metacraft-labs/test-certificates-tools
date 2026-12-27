@@ -105,17 +105,15 @@ jobs:
 
   test:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    needs: [choose-linux, choose-macos, choose-linux-arm64]
+    needs: [choose-linux, choose-macos]
     name: Test (${{ matrix.slug }})
-    runs-on: ${{ matrix.slug == 'macos-arm64' && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.slug == 'linux-x64' && fromJSON(needs.choose-linux.outputs.runs_on) || matrix.slug == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runs-on }}
+    runs-on: ${{ matrix.slug == 'macos-arm64' && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.slug == 'linux-x64' && fromJSON(needs.choose-linux.outputs.runs_on) || matrix.runs-on }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - slug: linux-x64
             runs-on: [self-hosted, linux, x64]
-          - slug: linux-arm64
-            runs-on: [self-hosted, linux, arm64]
           - slug: macos-arm64
             runs-on: [self-hosted, macos, arm64]
     steps:
@@ -163,6 +161,50 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  # The linux-arm64 leg of the test job above, as a job of its own: it runs on
+  # the runner choose-linux-arm64 names and holds no credential that can
+  # write. Sources are read with the job's own token (contents: read), and its
+  # log goes only to the artifact upload.
+  test-linux-arm64:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    needs: choose-linux-arm64
+    name: Test (linux-arm64)
+    permissions:
+      contents: read
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The conformance test reads the specification's vectors at the commit
+      # tests/spec-vectors.pin names, from git's object store, so the clone
+      # needs full history rather than a shallow tip.
+      - name: Checkout the specification (for its conformance vectors)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: metacraft-labs/test-certificates-spec
+          path: .ci/test-certificates-spec
+          fetch-depth: 0
+
+      - name: Setup Dev Environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
+        with:
+          env-flavor: nix
+
+      - name: Run tests
+        shell: bash
+        env:
+          TEST_CERTIFICATES_SPEC_DIR: ${{ github.workspace }}/.ci/test-certificates-spec
+        run: dev-exec just test 2>&1 | tee test.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-logs-linux-arm64
+          path: test.log
+          retention-days: 7
 
   test-windows:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
