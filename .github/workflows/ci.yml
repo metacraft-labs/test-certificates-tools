@@ -37,27 +37,24 @@ concurrency:
 jobs:
   choose-linux:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    # Public repository: free GitHub-hosted runners unless CI_RUNNER_MODE says
-    # otherwise, with the self-hosted capability labels as the fallback.
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@cd73eba732b9190499ec78e1e65b0dd784507440
+    # The called workflow gives a public repository GitHub's own runners; the
+    # self-hosted capability labels are the fallback for any other.
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: ubuntu-24.04
       fallback: '["self-hosted","linux","x64"]'
 
   choose-macos:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@cd73eba732b9190499ec78e1e65b0dd784507440
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
       fallback: '["self-hosted","macos","arm64"]'
 
   choose-linux-arm64:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-    # GitHub's free hosted ARM runner for this public repository. The
-    # self-hosted `[self-hosted, linux, arm64]` pool is the fallback; it is
-    # disabled in the central GARM today (infra central-garm.nix, 2026-10-09),
-    # so without a hosted preference this leg queued with no runner at all.
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@cd73eba732b9190499ec78e1e65b0dd784507440
+    # GitHub's hosted ARM runner for this public repository.
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: ubuntu-24.04-arm
       fallback: '["self-hosted","linux","arm64"]'
