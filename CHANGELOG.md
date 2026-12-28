@@ -1,0 +1,44 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Changes made
+before this file was started are in the git history.
+
+## Unreleased
+
+### Added
+
+- `putOwnSignedCertificate`: the signing writer of the store, for the process
+  that made the signature it delivers. It is a library call with no command.
+  It takes the certificate from memory and refuses one that is not signed. It
+  replaces a regular file it owns under the certificate's name, whatever that
+  file holds, and refuses a symbolic link, a directory or another account's
+  file. Every command, hook and notes operation stays a relay. A relay must
+  not call it: it could replace a good stored signature with a bad one.
+- The content-id recipe builds for JavaScript, with the host supplying git
+  and file access. The native defaults are not compiled into a JavaScript
+  build, and a host field left unset is refused by name.
+- `rootInsideRepository`, `rootInsideTree` and `pathIsInside`: a producer's
+  check that a store root is not inside the working tree its tests ran in.
+  On Windows it does not resolve symbolic links or junctions.
+- `find` returns, with each candidate, the bytes it read (`Candidate.bytes`),
+  so a caller need not read the record again by path.
+- `listContentDirs`: the content directories of one algorithm in a store
+  root, newest first.
+
+### Changed
+
+- **Windows:** `put` refuses a symbolic link or other reparse point, or a
+  directory, under a certificate's name, as it already did on Linux and macOS.
+  It used to follow a symbolic link there.
+- An index with an unmerged entry anywhere has no content id for the commit
+  being made, even when the scope leaves the entry out. The id is refused
+  with the conflicted path. The working tree is still refused only for an
+  unmerged entry within scope.
+
+### Fixed
+
+- A store root, and its writer lock, created under a umask that removes the
+  owner's write bit are now `0700` and `0600`. Before, the root came out
+  unwritable and `put` failed.
