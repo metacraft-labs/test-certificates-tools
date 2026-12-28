@@ -14,8 +14,18 @@
 ##    beginning with ``.`` and not ending in ``.toml``.
 ## 3. It is flushed (``fsync``), then renamed onto its final name.
 ##
-## This tool relays signatures; it never makes or verifies them. A signed
-## relay replaces an unsigned record, but preserves an existing signed copy.
+## Two writers share this one path, and differ only in what they do with a
+## file already under the name (Transport §2.3):
+##
+## * ``putCertificate`` (and the ``put`` command, and every other command,
+##   hook and notes operation) is a **relay**. This tool relays signatures;
+##   it never makes or verifies them. A signed relay replaces an unsigned
+##   record, but preserves an existing signed copy.
+## * ``putOwnSignedCertificate`` is the **signing writer**, and no command
+##   reaches it (Tooling §5). It replaces whatever regular file of its
+##   caller's account is under the name.
+##
+## Relay rules:
 ## An unsigned record keeps an existing readable, matching record. Malformed,
 ## unreadable and misnamed existing records are reported and left unchanged.
 ## The name hashes the payload; the signature block is excluded. The tool does not verify signatures (Tooling §1),
@@ -66,6 +76,16 @@ type
     ## once the temporary file is written and flushed, just before the rename.
     ## ``nil`` in production.
 
+  WriterRole = enum
+    ## Which Transport §2.3 writer a write is. Not exported: the role is
+    ## chosen by calling ``putCertificate`` or ``putOwnSignedCertificate``,
+    ## never passed in, so no command can turn a relay into a signer.
+    relayWriter ## Received the certificate; keeps an existing signed copy.
+    signingWriter ## Made the signature it delivers; replaces what is there.
+
+  ExistingRead = tuple[text, problem: string]
+    ## The bytes of the file under the name, or why they could not be read.
+
   PutResult* = object
     ok*: bool
     path*: string ## The record's full path.
@@ -78,6 +98,44 @@ type
 const
   UserDirMode = 0o700
   UserFileMode = 0o600
+
+proc keepExisting(
+    role: WriterRole,
+    signed: bool,
+    name: StoreName,
+    ownerProblem: proc(): string {.closure.},
+    readExisting: proc(): ExistingRead {.closure.},
+): tuple[keep: bool, problem: string] =
+  ## The replace decision, the ONLY place the two writers differ. Called
+  ## under the writer lock, once the name is known to hold a regular file
+  ## (anything else is refused before this, by both writers).
+  ##
+  ## * A signing writer replaces the file whatever it holds: unreadable,
+  ##   malformed, another payload, or a copy carrying another signature
+  ##   (Transport §2.3, "A signing writer may repair such a file"). It
+  ##   refuses only a file owned by another account (Tooling §5), and so
+  ##   never reads the file.
+  ## * A relay keeps an existing signed copy, and an existing unsigned copy
+  ##   when what it delivers is unsigned too. It cannot tell a valid
+  ##   signature from an invalid one, so a file it cannot read or parse, or
+  ##   that holds another payload, is reported and left as it is.
+  case role
+  of signingWriter:
+    (false, ownerProblem())
+  of relayWriter:
+    let existing = readExisting()
+    if existing.problem.len > 0:
+      return (false, existing.problem)
+    try:
+      let parsed = parseCertificate(existing.text)
+      if not parsed.ok:
+        return (false, "the existing certificate is malformed: " & parsed.problem)
+      let oldName = storeNameOf(parsed.certificate)
+      if not oldName.ok or oldName.relativePath != name.relativePath:
+        return (false, "the existing certificate does not match its store name")
+      (not signed or parsed.certificate.isSigned, "")
+    except CatchableError as err:
+      (false, "could not inspect the existing certificate: " & err.msg)
 
 proc systemPutSupported*(): bool =
   ## Whether ``put --system`` can keep its no-follow promise on this host.
@@ -296,6 +354,7 @@ when not defined(windows):
       name: StoreName,
       bytes: string,
       signed, system: bool,
+      role: WriterRole,
       hook: PutStepHook,
   ): PutResult =
     result.relative = name.relativePath
@@ -373,32 +432,37 @@ when not defined(windows):
         result.problem = "the existing certificate is not a regular file"
         return
       if exists:
-        let existingFd =
-          openat(dirFd, fileName.cstring, O_RDONLY or O_NOFOLLOW or O_CLOEXEC)
-        if existingFd < 0:
-          result.problem = errorText("could not inspect the existing certificate")
+        let shown = result.path
+        let existingUid = st.st_uid
+        let (keep, problem) = keepExisting(
+          role,
+          signed,
+          name,
+          ownerProblem = proc(): string =
+            if existingUid != geteuid():
+              "the existing certificate '" & shown & "' is owned by uid " & $existingUid &
+                ", not by this account (uid " & $geteuid() & "); refusing to replace it"
+            else:
+              "",
+          readExisting = proc(): ExistingRead =
+            let existingFd =
+              openat(dirFd, fileName.cstring, O_RDONLY or O_NOFOLLOW or O_CLOEXEC)
+            if existingFd < 0:
+              return ("", errorText("could not inspect the existing certificate"))
+            var existing: File
+            if not open(existing, FileHandle(existingFd), fmRead):
+              closeFd(existingFd)
+              return ("", "could not read the existing certificate")
+            try:
+              result = (existing.readAll(), "")
+            except CatchableError as err:
+              result = ("", "could not inspect the existing certificate: " & err.msg)
+            finally:
+              existing.close(),
+        )
+        if problem.len > 0:
+          result.problem = problem
           return
-        var existing: File
-        if not open(existing, FileHandle(existingFd), fmRead):
-          closeFd(existingFd)
-          result.problem = "could not read the existing certificate"
-          return
-        var keep: bool
-        try:
-          let parsed = parseCertificate(existing.readAll())
-          if not parsed.ok:
-            result.problem = "the existing certificate is malformed: " & parsed.problem
-            return
-          let oldName = storeNameOf(parsed.certificate)
-          if not oldName.ok or oldName.relativePath != name.relativePath:
-            result.problem = "the existing certificate does not match its store name"
-            return
-          keep = not signed or parsed.certificate.isSigned
-        except CatchableError as err:
-          result.problem = "could not inspect the existing certificate: " & err.msg
-          return
-        finally:
-          existing.close()
         if keep:
           discard futimens(dirFd, nil)
           if stillInStore():
@@ -484,6 +548,7 @@ else:
       name: StoreName,
       bytes: string,
       signed, system: bool,
+      role: WriterRole,
       hook: PutStepHook,
   ): PutResult =
     ## Path-based: Windows has no ``openat``. Only the user root is written
@@ -529,19 +594,28 @@ else:
         result.problem = "could not create '" & dir & "': " & err.msg
         return
       var keep = false
-      if fileExists(extendedPath(result.path)):
-        try:
-          let parsed = parseCertificate(readFile(extendedPath(result.path)))
-          if not parsed.ok:
-            result.problem = "the existing certificate is malformed: " & parsed.problem
-            return
-          let oldName = storeNameOf(parsed.certificate)
-          if not oldName.ok or oldName.relativePath != name.relativePath:
-            result.problem = "the existing certificate does not match its store name"
-            return
-          keep = not signed or parsed.certificate.isSigned
-        except CatchableError as err:
-          result.problem = "could not inspect the existing certificate: " & err.msg
+      let target = extendedPath(result.path)
+      if symlinkExists(target) or dirExists(target):
+        # Never followed or replaced, by either writer: the POSIX writer's
+        # "not a regular file". symlinkExists does not follow the link.
+        result.problem = "the existing certificate is not a regular file"
+        return
+      if fileExists(target):
+        var problem: string
+        (keep, problem) = keepExisting(
+          role,
+          signed,
+          name,
+          ownerProblem = proc(): string =
+            checkOwnedByCaller(target, "the existing certificate"),
+          readExisting = proc(): ExistingRead =
+            try:
+              (readFile(target), "")
+            except CatchableError as err:
+              ("", "could not inspect the existing certificate: " & err.msg),
+        )
+        if problem.len > 0:
+          result.problem = problem
           return
       if keep:
         try:
@@ -578,11 +652,15 @@ else:
         result.problem = "could not write '" & result.path & "': " & err.msg
         return
 
-proc putCertificate*(
-    root: string, bytes: string, system = false, beforeRename: PutStepHook = nil
+proc writeAs(
+    role: WriterRole,
+    root: string,
+    bytes: string,
+    system: bool,
+    beforeRename: PutStepHook,
 ): PutResult =
-  ## Parse ``bytes`` as a certificate and write it under its Transport §2.2
-  ## name in ``root`` (a user root, or with ``system`` a system partition).
+  ## The one writer behind both entry points: name the certificate, then
+  ## write it as ``role``.
   if root.len == 0:
     return PutResult(problem: "no store root to write to")
   if system and not systemPutSupported():
@@ -595,10 +673,53 @@ proc putCertificate*(
   if not parsed.ok:
     return
       PutResult(problem: "not a certificate this store can name: " & parsed.problem)
+  if role == signingWriter and not parsed.certificate.isSigned:
+    return PutResult(
+      problem:
+        "putOwnSignedCertificate delivers only a signed certificate (a non-empty " &
+        "signature algorithm and value, Transport §2.3); this one is not signed"
+    )
   let name = storeNameOf(parsed.certificate)
   if not name.ok:
     return PutResult(problem: name.problem)
-  writeRecord(root, name, bytes, parsed.certificate.isSigned, system, beforeRename)
+  writeRecord(
+    root, name, bytes, parsed.certificate.isSigned, system, role, beforeRename
+  )
+
+proc putCertificate*(
+    root: string, bytes: string, system = false, beforeRename: PutStepHook = nil
+): PutResult =
+  ## Parse ``bytes`` as a certificate and write it under its Transport §2.2
+  ## name in ``root`` (a user root, or with ``system`` a system partition),
+  ## as a relay (Transport §2.3): an existing signed copy is kept.
+  writeAs(relayWriter, root, bytes, system, beforeRename)
+
+proc putOwnSignedCertificate*(
+    root: string, bytes: string, system = false, beforeRename: PutStepHook = nil
+): PutResult =
+  ## Write a certificate whose signature the CALLER made, as Transport §2.3's
+  ## signing writer (Tooling §5): it replaces the file under the name.
+  ##
+  ## **Only the process that made the signature calls this.** A client of a
+  ## signing daemon is a relay, even when it is the framework's own test
+  ## runner, and uses ``putCertificate``: a relay that called this could
+  ## replace a good stored signature with a bad one, since it cannot tell
+  ## the two apart. That is why it is a call of its own rather than an
+  ## option of put, and why no command, hook or notes operation reaches it.
+  ##
+  ## ``bytes`` is the certificate itself, never a path: there is no file or
+  ## standard-input form. A certificate that is not signed (a non-empty
+  ## signature ``algorithm`` and ``value``) is refused and nothing is
+  ## written.
+  ##
+  ## It replaces the existing file even when that file cannot be read or
+  ## parsed, or holds another payload. It replaces only a regular file owned
+  ## by the caller's account: a symbolic link, a directory or a file owned by
+  ## another account is refused and left unchanged. Everything else is
+  ## ``putCertificate``'s: the same ``.write-lock``, the same atomic write and
+  ## modes, the same retry after a prune, and in a system partition every
+  ## check a relay makes.
+  writeAs(signingWriter, root, bytes, system, beforeRename)
 
 proc putFile*(root, path: string, system = false): PutResult =
   ## ``putCertificate`` over a file's contents.

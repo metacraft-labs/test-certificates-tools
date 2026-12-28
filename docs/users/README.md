@@ -90,7 +90,8 @@ written).
   `[certificate.signature]` block) replaces an unsigned copy only. It preserves
   an existing signed copy; an **unsigned** relay keeps either. `put` neither
   makes nor verifies signatures. A stored record that cannot be read, parsed
-  or matched to its name is reported and left unchanged.
+  or matched to its name is reported and left unchanged, and so is a
+  symbolic link or a directory under the name, which is never followed.
 - A user root created by `put` is readable and writable by its owner only.
   An existing user root must belong to the effective account running `put`
   or `prune`; foreign roots are refused without changing their permissions.
@@ -111,6 +112,20 @@ written).
 
 Library: `putCertificate(root, bytes, system = false): PutResult`,
 `putFile(root, path, system = false): PutResult`.
+
+`putOwnSignedCertificate(root, bytes, system = false): PutResult` is the
+signing writer, for a producer delivering a certificate whose signature it
+made itself. No command, hook or notes operation calls it. Only the process
+that made the signature may call it: a client of a signing daemon is a relay,
+even when it is the framework's own test runner, and uses `putCertificate`.
+A relay that called it could replace a good stored signature with a bad one,
+because it cannot tell the two apart. It takes the certificate from memory and
+refuses one that is not signed, writing nothing. Under the name it replaces a
+regular file owned by the caller's account, even one it cannot read or parse
+or one holding another payload. A symbolic link, a directory or another
+account's file is reported and left unchanged. Otherwise it writes exactly as
+`putCertificate` does: the same writer lock, the same atomic write and modes,
+and with `system` the same partition checks.
 
 ### `find`
 

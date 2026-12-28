@@ -651,3 +651,286 @@ suite "put":
         )
         check run.exitCode == 1
         check "numeric uid" in run.errors
+
+# ---------------------------------------------------------------------------
+# The two writers of Transport §2.3, on the same cases: ``putCertificate``
+# (``put``, a relay) and ``putOwnSignedCertificate`` (Tooling §5, the signing
+# writer). The standard has no store-writing vector group (its store/ group
+# is store paths), so the cases are this table, and both writers run every
+# row. A file owned by another account needs a second account, and is the
+# row t_permissions adds.
+# ---------------------------------------------------------------------------
+
+type
+  Writer = enum
+    relayPut = "put"
+    ownSigned = "putOwnSignedCertificate"
+
+  Outcome = enum
+    written ## Succeeds, and the name now holds the input.
+    kept ## Succeeds, and the name keeps what it held.
+    refused ## Fails, and the name keeps what it held.
+
+  WriterExpect = tuple[outcome: Outcome, problem: string]
+    ## ``problem``: a part of the refusal's text.
+
+  WriterCase = object
+    name: string
+    existing: proc(path, dir: string) {.closure.}
+      ## Leaves something under the record's name; nil: nothing is there.
+    input: string
+    put, own: WriterExpect
+
+proc deliver(writer: Writer, root, input: string): PutResult =
+  case writer
+  of relayPut:
+    putCertificate(root, input)
+  of ownSigned:
+    putOwnSignedCertificate(root, input)
+
+proc describeName(path: string): string =
+  ## What is under ``path``, precisely enough to tell a kept file (same
+  ## inode, same bytes) from a replaced one, even when it cannot be read.
+  when defined(windows):
+    if symlinkExists(path):
+      "link -> " & expandSymlink(path)
+    elif dirExists(path):
+      "directory"
+    elif fileExists(path):
+      "file: " & readFile(path)
+    else:
+      "nothing"
+  else:
+    var st: Stat
+    if lstat(path.cstring, st) != 0:
+      return "nothing"
+    if S_ISLNK(st.st_mode):
+      let target = expandSymlink(path)
+      return "link -> " & target & " (" & readFile(target) & ")"
+    if S_ISDIR(st.st_mode):
+      return "directory, inode " & $st.st_ino
+    result =
+      "file, inode " & $st.st_ino & ", mode " & toOct(int(st.st_mode) and 0o777, 3)
+    try:
+      result.add ": " & readFile(path)
+    except IOError:
+      result.add ", unreadable"
+
+let signedOne = certificateText(ContentX, signed = true)
+  ## Signed, with ``key_id``; the other rows share its name.
+let signedTwo = signedOne.replace("value = \"c2lnbmF0dXJl\"", "value = \"b3RoZXI=\"")
+  ## Another signature over the same payload.
+let unsignedOne = signedOne.split("\n[certificate.signature]")[0] & "\n"
+  ## The same payload with no signature block.
+let emptyBlockOne =
+  unsignedOne & "\n[certificate.signature]\nalgorithm = \"\"\nvalue = \"\"\n"
+  ## The same payload with an empty block: unsigned (Canonical-Payload §6).
+
+proc writerCases(): seq[WriterCase] =
+  proc file(text: string): proc(path, dir: string) {.closure.} =
+    result = proc(path, dir: string) =
+      createDir(path.parentDir)
+      writeFile(path, text)
+
+  proc directoryAt(path, dir: string) =
+    createDir(path)
+
+  when not defined(windows):
+    proc linkAt(path, dir: string) =
+      createDir(path.parentDir)
+      writeFile(dir / "victim", "victim")
+      createSymlink(dir / "victim", path)
+
+    proc unreadableAt(path, dir: string) =
+      createDir(path.parentDir)
+      writeFile(path, signedTwo)
+      setFilePermissions(path, {})
+
+  result = @[
+    WriterCase(
+      name: "signed over a signed copy",
+      existing: file(signedOne),
+      input: signedTwo,
+      put: (kept, ""),
+      own: (written, ""),
+    ),
+    WriterCase(
+      name: "unsigned over a signed copy",
+      existing: file(signedOne),
+      input: unsignedOne,
+      put: (kept, ""),
+      own: (refused, "not signed"),
+    ),
+    WriterCase(
+      name: "unsigned into an empty name",
+      existing: nil,
+      input: unsignedOne,
+      put: (written, ""),
+      own: (refused, "not signed"),
+    ),
+    WriterCase(
+      name: "an empty signature block into an empty name",
+      existing: nil,
+      input: emptyBlockOne,
+      put: (written, ""),
+      own: (refused, "not signed"),
+    ),
+    WriterCase(
+      name: "signed over an unsigned copy",
+      existing: file(unsignedOne),
+      input: signedOne,
+      put: (written, ""),
+      own: (written, ""),
+    ),
+    WriterCase(
+      name: "signed over an unparseable file",
+      existing: file("not a certificate\x00\xff\n"),
+      input: signedOne,
+      put: (refused, "malformed"),
+      own: (written, ""),
+    ),
+    WriterCase(
+      name: "signed over another payload under the name",
+      existing: file(certificateText(ContentX, targets = @["t-other"], signed = true)),
+      input: signedOne,
+      put: (refused, "does not match its store name"),
+      own: (written, ""),
+    ),
+    WriterCase(
+      name: "signed over a directory at the name",
+      existing: directoryAt,
+      input: signedOne,
+      put: (refused, "not a regular file"),
+      own: (refused, "not a regular file"),
+    ),
+  ]
+  when not defined(windows):
+    # Windows: creating a symbolic link needs a privilege the test account
+    # may not hold. As root a mode-000 file is still readable.
+    result.add WriterCase(
+      name: "signed over a symbolic link at the name",
+      existing: linkAt,
+      input: signedOne,
+      put: (refused, "not a regular file"),
+      own: (refused, "not a regular file"),
+    )
+    if geteuid() != 0:
+      result.add WriterCase(
+        name: "signed over an unreadable copy",
+        existing: unreadableAt,
+        input: signedOne,
+        put: (refused, "could not inspect the existing certificate"),
+        own: (written, ""),
+      )
+
+suite "the two writers":
+  test "put_and_the_signing_writer_on_the_same_cases":
+    for row in writerCases():
+      for writer in Writer:
+        let dir = scratchDir()
+        defer:
+          cleanup(dir)
+        let root = dir / "store"
+        let path = root / toNative(relativeOf(signedOne))
+        if row.input != unsignedOne and row.input != emptyBlockOne:
+          doAssert relativeOf(row.input) == relativeOf(signedOne)
+        if row.existing != nil:
+          row.existing(path, dir)
+        let before = describeName(path)
+        let expect =
+          case writer
+          of relayPut: row.put
+          of ownSigned: row.own
+        let got = deliver(writer, root, row.input)
+        checkpoint "row=\"" & row.name & "\" writer=" & $writer & " expected=" &
+          $expect.outcome & " ok=" & $got.ok & " kept=" & $got.kept & " problem=" &
+          got.problem
+        case expect.outcome
+        of written:
+          check got.ok
+          check not got.kept
+          check got.path == path
+          check readFile(path) == row.input
+          when not defined(windows):
+            check modeOf(path) == 0o600
+        of kept:
+          check got.ok
+          check got.kept
+          check describeName(path) == before
+        of refused:
+          check not got.ok
+          check expect.problem in got.problem
+          check describeName(path) == before
+          if row.existing == nil:
+            check not dirExists(root) # refused before the store was touched
+        if dirExists(path.parentDir):
+          for kind, entry in walkDir(path.parentDir):
+            check not entry.extractFilename.startsWith(".") # no temporary left
+
+  test "two_writers_at_once_are_serialized_and_no_signed_copy_is_lost":
+    # The signing writer holds the lock, its record written but not yet
+    # renamed, while a second writer, put or the signing writer, delivers
+    # another signature for the same name. The second must wait for the
+    # lock, then decide on what the first published: put keeps it, the
+    # signing writer replaces it with its own. The waiting writer is a
+    # forked child, started before the first writer opens the lock so it
+    # inherits no descriptor of it.
+    when defined(windows):
+      # POSIX only: the waiting writer is a fork()ed library call, and
+      # putOwnSignedCertificate has no command to run as a process.
+      skip()
+    else:
+      for waiting in Writer:
+        let dir = scratchDir()
+        defer:
+          cleanup(dir)
+        let root = dir / "store"
+        var go: array[2, cint]
+        require pipe(go) == 0
+        let pid = fork()
+        require pid >= 0
+        if pid == 0:
+          discard posix.close(go[1])
+          var signal: char
+          discard posix.read(go[0], addr signal, 1)
+          let r = deliver(waiting, root, signedTwo)
+          exitnow(
+            if not r.ok:
+              1
+            elif r.kept:
+              3
+            else:
+              0
+          )
+        discard posix.close(go[0])
+        var waited = false
+        let first = putOwnSignedCertificate(
+          root,
+          signedOne,
+          beforeRename = proc(attempt: int) =
+            var signal = 'g'
+            discard posix.write(go[1], addr signal, 1)
+            sleep(200)
+            var status: cint
+            waited = waitpid(pid, status, WNOHANG) == 0,
+        )
+        discard posix.close(go[1])
+        var status: cint
+        require waitpid(pid, status, 0) == pid
+        let code =
+          if WIFEXITED(status):
+            int(WEXITSTATUS(status))
+          else:
+            -1
+        let final = readFile(first.path)
+        checkpoint "row=\"two writers at once\" waiting=" & $waiting & " exit=" & $code
+        check first.ok
+        check waited # the second writer was still waiting on the lock
+        case waiting
+        of relayPut:
+          check code == 3 # kept
+          check final == signedOne
+        of ownSigned:
+          check code == 0 # replaced
+          check final == signedTwo
+        check parseCertificate(final).certificate.isSigned

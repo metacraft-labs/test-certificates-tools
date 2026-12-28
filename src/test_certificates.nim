@@ -18,6 +18,10 @@
 ## ``hook install``              ``installPrePushHook``
 ## ============================  ==============================================
 ##
+## One call has no command: ``putOwnSignedCertificate``, put's signing writer
+## (Tooling §5), for the process that made the signature it delivers. Every
+## command, hook and notes operation writes as a relay.
+##
 ## Errors are returned in the result objects, never raised to the caller and
 ## never fatal, and nothing here logs: reporting is the caller's.
 ##

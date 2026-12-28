@@ -268,6 +268,44 @@ suite "store permission preconditions":
       check not dirExists(root / "v1")
       check readFile(root / "sentinel") == "unchanged"
 
+    test "a record owned by another account is kept by put and refused by the signing writer":
+      # The foreign-owner row of t_put's two-writer table, here because the
+      # fixture needs a second account. The root and its directories are
+      # this account's; only the record under the name is the recipient's.
+      # The signing writer refuses it (Tooling §5) and leaves it as it was.
+      # put, a relay, reads it and keeps the signed copy, as it keeps any
+      # signed copy: put makes no ownership check on an existing record.
+      let signed = certificateText(Content, signed = true)
+      let other = signed.replace("value = \"c2lnbmF0dXJl\"", "value = \"b3RoZXI=\"")
+      for own in [false, true]:
+        let dir = scratchDir()
+        defer:
+          cleanup(dir)
+        let root = dir / "store"
+        let path = root / toNative(relativeOf(signed))
+        createDir(path.parentDir)
+        writeFile(path, signed)
+        let foreign = recipientAccount()
+        mustRun(["chown", foreign, path], dir)
+        let got =
+          if own:
+            putOwnSignedCertificate(root, other)
+          else:
+            putCertificate(root, other)
+        checkpoint "row=\"a file owned by another account\" writer=" &
+          (if own: "putOwnSignedCertificate" else: "put") & " ok=" & $got.ok &
+          " problem=" & got.problem
+        if own:
+          check not got.ok
+          check "owned by uid " & foreign in got.problem
+        else:
+          check got.ok
+          check got.kept
+        var st: Stat
+        check lstat(path.cstring, st) == 0
+        check $st.st_uid == foreign
+        check readFile(path) == signed
+
     for partitionMode in ["0750", "2750"]:
       test "a different group remains readable under umask 077, mode " & partitionMode &
         ":":

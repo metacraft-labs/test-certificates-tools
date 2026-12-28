@@ -55,10 +55,12 @@ when defined(windows):
     memory: pointer
   ): pointer {.stdcall, dynlib: "kernel32", importc: "LocalFree".}
 
-  proc checkUserRootOwner*(root: string): string =
-    ## Empty on success; a diagnostic on any failed or unsupported check.
+  proc checkOwnedByCaller*(path, kind: string): string =
+    ## Whether ``path`` (a directory or a file, ``kind`` naming it in the
+    ## diagnostic) is owned by the effective account. Empty on success; a
+    ## diagnostic on any failed or unsupported check.
     let directory = ownerCreateFile(
-      newWideCString(root),
+      newWideCString(path),
       DWORD(0x00020000),
       DWORD(7),
       nil,
@@ -68,7 +70,7 @@ when defined(windows):
     )
     if directory == INVALID_HANDLE_VALUE:
       return
-        "could not check ownership of user root '" & root & "': " &
+        "could not check ownership of " & kind & " '" & path & "': " &
         osErrorMsg(osLastError())
     defer:
       discard closeHandle(directory)
@@ -77,12 +79,12 @@ when defined(windows):
       ownerGetSecurityInfo(directory, 1, 1, addr sid, nil, nil, nil, addr descriptor)
     if error != 0:
       return
-        "could not check ownership of user root '" & root & "': " &
+        "could not check ownership of " & kind & " '" & path & "': " &
         osErrorMsg(OSErrorCode(error))
     defer:
       discard ownerLocalFree(descriptor)
     if sid == nil:
-      return "user root '" & root & "' has no account owner"
+      return kind & " '" & path & "' has no account owner"
     var token: Handle
     if ownerOpenThreadToken(ownerCurrentThread(), 8, WINBOOL(1), addr token) == 0:
       # ERROR_NO_TOKEN means this thread is not impersonating. Other errors
@@ -116,4 +118,8 @@ when defined(windows):
       let candidate = cast[ptr pointer](buffer)[]
       if candidate != nil and ownerEqualSid(sid, candidate) != 0:
         return ""
-    "user root '" & root & "' is owned by another account"
+    kind & " '" & path & "' is owned by another account"
+
+  proc checkUserRootOwner*(root: string): string =
+    ## Empty when the user root ``root`` is owned by the effective account.
+    checkOwnedByCaller(root, "user root")
