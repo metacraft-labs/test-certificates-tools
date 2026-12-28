@@ -33,21 +33,6 @@ type
     kind*: StateKind
     revision*: string ## ``skCommit`` only.
 
-  NoContentIdCondition* = enum
-    ## Content-Id §3: working-tree states with no content id.
-    ncUnmerged = "the index has unmerged entries"
-    ncAssumeUnchanged = "entries are marked assume-unchanged"
-    ncSkipWorktree =
-      "entries are kept out of the working tree (skip-worktree, as a sparse checkout " &
-      "marks every file outside its patterns), present or absent; run in a full " &
-      "checkout, or, if the framework knows which inputs its tests read, scope the " &
-      "claim to paths inside the checked-out part"
-    ncSubmoduleModified = "a nested repository has modified content"
-
-  Refusal* = object
-    condition*: NoContentIdCondition
-    paths*: seq[string]
-
   ComputeOutcome* = enum
     coComputed ## ``id`` holds the content id.
     coNoContentId ## The state has none (Content-Id §3); see ``refusals``.
@@ -402,15 +387,16 @@ proc blobDigests(
     result.digests.add sha256Hex(content)
   result.ok = true
 
-proc manifestOfTree(
-    context: GitContext, toplevel, tree: string
-): tuple[ok: bool, digest, problem: string] =
+proc invalidManifest(problem: string): ManifestDigest =
+  (false, "", problem, @[])
+
+proc manifestOfTree(context: GitContext, toplevel, tree: string): ManifestDigest =
   ## ``manifest-v1-sha256`` of a tree holding exactly the in-scope entries at
   ## their full paths. Its blobs are the content "as the VCS would record
   ## it" (Content-Id §2).
   let listing = git(context, toplevel, ["ls-tree", "-r", "-z", "--full-tree", tree])
   if not listing.ok:
-    return (false, "", listing.failure)
+    return invalidManifest(listing.failure)
   var entries: seq[ManifestEntry]
   var blobs: seq[string]
   var blobAt: seq[int]
@@ -419,7 +405,7 @@ proc manifestOfTree(
     let tab = record.find('\t')
     let fields = (if tab < 0: @[] else: record[0 ..< tab].split(' '))
     if fields.len != 3:
-      return (false, "", "`git ls-tree` printed a record this recipe cannot read")
+      return invalidManifest("`git ls-tree` printed a record this recipe cannot read")
     let path = record[tab + 1 ..^ 1]
     case fields[1]
     of "blob":
@@ -432,15 +418,13 @@ proc manifestOfTree(
         path: path, mode: fields[0], contentSha256: sha256Hex(fields[2])
       )
     else:
-      return (
-        false,
-        "",
+      return invalidManifest(
         "`git ls-tree -r` listed a " & fields[1] &
-          " entry, which a manifest has no record for",
+          " entry, which a manifest has no record for"
       )
   let read = blobDigests(context, toplevel, blobs)
   if not read.ok:
-    return (false, "", read.problem)
+    return invalidManifest(read.problem)
   for i, at in blobAt:
     entries[at].contentSha256 = read.digests[i]
   manifestDigest(entries)
@@ -645,6 +629,16 @@ proc computeImpl(
 
     if algorithm == caManifestV1Sha256:
       let manifest = manifestOfTree(context, toplevel, tree)
+      if manifest.refusals.len > 0:
+        # Content-Id §3: a path containing NUL. git records no such path, so
+        # this guards a tree written by something else.
+        return ComputedContentId(
+          outcome: coNoContentId,
+          algorithm: algorithm,
+          toplevel: toplevel,
+          refusals: manifest.refusals,
+          problem: manifest.problem,
+        )
       if not manifest.ok:
         return failed(manifest.problem)
       return ComputedContentId(

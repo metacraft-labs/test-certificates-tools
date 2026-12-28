@@ -27,6 +27,24 @@ type
       ## the algorithm defines the digest length (Content-Id §1).
     cifMalformed ## Decidably invalid.
 
+  NoContentIdCondition* = enum
+    ## Content-Id §3: states with no content id. ``content_state`` detects
+    ## the working-tree ones; ``manifestDigest`` the unrepresentable path.
+    ncUnmerged = "the index has unmerged entries"
+    ncAssumeUnchanged = "entries are marked assume-unchanged"
+    ncSkipWorktree =
+      "entries are kept out of the working tree (skip-worktree, as a sparse checkout " &
+      "marks every file outside its patterns), present or absent; run in a full " &
+      "checkout, or, if the framework knows which inputs its tests read, scope the " &
+      "claim to paths inside the checked-out part"
+    ncSubmoduleModified = "a nested repository has modified content"
+    ncUnrepresentablePath =
+      "a path cannot be represented in manifest-v1: it contains NUL"
+
+  Refusal* = object ## One §3 condition and the in-scope paths that meet it.
+    condition*: NoContentIdCondition
+    paths*: seq[string]
+
   ContentId* = object
     ## A classified content id. ``text`` is always the input, verbatim.
     form*: ContentIdForm
@@ -169,34 +187,57 @@ proc scopePathProblem*(path: string): string =
       return "scope path `" & path & "` has an empty, `.` or `..` component"
   ""
 
-proc manifestDigest*(
-    entries: openArray[ManifestEntry]
-): tuple[ok: bool, digest, problem: string] =
+type ManifestDigest* = tuple[ok: bool, digest, problem: string, refusals: seq[Refusal]]
+  ## ``ok``: ``digest`` holds the digest. Otherwise ``refusals`` is non-empty
+  ## when the entries have no ``manifest-v1-sha256`` id (Content-Id §3), and
+  ## empty when they are not entries §4.2 defines, a caller's error.
+
+proc invalidEntries(problem: string): ManifestDigest =
+  (false, "", problem, @[])
+
+proc manifestDigest*(entries: openArray[ManifestEntry]): ManifestDigest =
   ## The ``manifest-v1-sha256`` digest of ``entries`` (already scoped), or why
-  ## they cannot have one: an unknown mode, a path that is empty, contains NUL
-  ## or is not in normal form, or a duplicate path (Content-Id §3, §4.2).
+  ## they cannot have one.
+  ##
+  ## A path containing NUL is a state with no content id: Content-Id §3, "A
+  ## path cannot be represented — a path containing NUL, for manifest-v1".
+  ## It is answered as a refusal (``ncUnrepresentablePath``, naming every
+  ## such path), never as a failure, so a caller refuses to issue as §3
+  ## requires. An unknown mode, a path that is empty or not in normal form,
+  ## a content digest that is not SHA-256, or a duplicate path is not an
+  ## entry list §4.2 defines (its paths are repo-relative, never begin with
+  ## ``./`` or ``/``, and are unique): an error, with no refusal.
   var sorted = @entries
+  var unrepresentable: seq[string]
   for e in sorted:
     if e.mode notin ManifestModes:
-      return (
-        false,
-        "",
+      return invalidEntries(
         "entry `" & e.path & "` has mode " & e.mode &
-          ", which a manifest has no record for",
+          ", which a manifest has no record for"
       )
-    if e.path.len == 0 or '\0' in e.path:
-      return (false, "", "a path that is empty or contains NUL cannot be represented")
+    if e.path.len == 0:
+      return invalidEntries("an empty path is not a repo-relative path")
     if e.path.startsWith("/") or e.path.startsWith("./"):
-      return (false, "", "path `" & e.path & "` is not repo-relative")
+      return invalidEntries("path `" & e.path & "` is not repo-relative")
     if not isLowerHex(e.contentSha256) or e.contentSha256.len != 64:
-      return (false, "", "entry `" & e.path & "` carries no SHA-256 of its content")
+      return invalidEntries("entry `" & e.path & "` carries no SHA-256 of its content")
+    if '\0' in e.path:
+      unrepresentable.add e.path
   sorted.sort(
     proc(a, b: ManifestEntry): int =
       byteOrder(a.path, b.path)
   )
+  for i in 1 ..< sorted.len:
+    if sorted[i - 1].path == sorted[i].path:
+      return invalidEntries("path `" & sorted[i].path & "` appears twice")
+  if unrepresentable.len > 0:
+    return (
+      false,
+      "",
+      "this state has no content id (Content-Id §3)",
+      @[Refusal(condition: ncUnrepresentablePath, paths: unrepresentable)],
+    )
   var ctx = initSha256()
-  for i, e in sorted:
-    if i > 0 and sorted[i - 1].path == e.path:
-      return (false, "", "path `" & e.path & "` appears twice")
+  for e in sorted:
     ctx.update(e.mode & " " & e.contentSha256 & " " & e.path & "\0")
-  (true, ctx.hexDigest(), "")
+  (true, ctx.hexDigest(), "", @[])

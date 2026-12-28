@@ -9,11 +9,14 @@
 ##   ``defaultGitRunner`` answers what the default host answers, every
 ##   command reaches it (``PATH`` holds no git while it runs, so a command
 ##   spawned behind its back fails), the recipe's settings are in every
-##   recorded command, and a host that refuses every command fails the
-##   computation with an error.
+##   recorded command, a host that refuses every command fails the
+##   computation with an error, and a host that fails only ``cat-file``
+##   fails the manifest with git's message.
 ## * library_host_seam_routes_the_recipes_file_access — the index copy, its
 ##   date and the temporary directory go through ``ContentIdFiles``; a
-##   failing file operation is a reported failure, never an exception.
+##   failing file operation is a reported failure, never an exception; the
+##   temporary directory is removed after a computed, a refused and a failed
+##   computation alike.
 ## * library_host_seam_rewords_refusals
 ## * library_host_seam_covers_prune_protection — ``pruneProtection`` (what
 ##   ``prune`` keeps) runs every command through the host, over a repository
@@ -194,6 +197,31 @@ suite "content-id host seam":
       check "this host runs no git" in refused.problem
     check not headContentIds(all[0].repo, host = refusing).ok
 
+    # A host that fails only `cat-file`: the manifest, which reads every
+    # blob, fails with git's own message, never with the digest of a blob
+    # it did not read. The git-tree ids, which read no blob, still compute.
+    let planted = "fatal: planted failure reading a blob"
+    let inner = defaultGitRunner(gitExe)
+    let noBlobs = ContentIdHost(
+      runGit: proc(call: GitInvocation): GitRun =
+        if "cat-file" in call.args:
+          GitRun(started: true, exitCode: 128, stderr: planted & "\n")
+        else:
+          inner(call)
+    )
+    for c in all:
+      if c.native or c.algorithm != caManifestV1Sha256 or c.label != "ordinary" or
+          c.scope == @["in"]: # no blob in scope, so nothing to read
+        continue
+      checkpoint describe(c)
+      let unread = compute(c, noBlobs)
+      check unread.outcome == coFailed
+      check unread.id == ""
+      check planted in unread.problem
+    let tree = computeContentId(all[0].repo, worktreeState(), host = noBlobs)
+    check tree.outcome == coComputed
+    check tree == computeContentId(all[0].repo, worktreeState())
+
   test "library_host_seam_routes_the_recipes_file_access":
     let repo = newRepo()
     writeFile(repo / "a.txt", "a\n")
@@ -238,13 +266,34 @@ suite "content-id host seam":
         "removeDir " & scratch,
       ]
 
-    # A file operation that fails is the computation's failure, reported.
+    check not dirExists(scratch)
+
+    # A refused computation (Content-Id §3) removes its temporary directory.
+    discard gitIn(repo, ["update-index", "--assume-unchanged", "a.txt"])
+    operations.setLen 0
+    let refused = computeContentId(repo, worktreeState(), host = host)
+    check refused.outcome == coNoContentId
+    checkpoint operations.join("\n")
+    require operations.len > 0 and operations[0].startsWith("createTempDir ")
+    let refusedScratch = operations[0].split(' ', 1)[1]
+    check operations[^1] == "removeDir " & refusedScratch
+    check not dirExists(refusedScratch)
+    discard gitIn(repo, ["update-index", "--no-assume-unchanged", "a.txt"])
+
+    # A file operation that fails is the computation's failure, reported,
+    # and its temporary directory is removed all the same.
     files.copyFile = proc(source, dest: string) =
       raise newException(IOError, "this host copies nothing")
+    operations.setLen 0
     let failing =
       computeContentId(repo, worktreeState(), host = ContentIdHost(files: files))
     check failing.outcome == coFailed
     check "this host copies nothing" in failing.problem
+    checkpoint operations.join("\n")
+    require operations.len > 0 and operations[0].startsWith("createTempDir ")
+    let failedScratch = operations[0].split(' ', 1)[1]
+    check operations[^1] == "removeDir " & failedScratch
+    check not dirExists(failedScratch)
 
     # Outside a repository, the metadata probes go through the host too.
     let outside = scratchDir("tcert-seam-outside-")

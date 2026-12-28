@@ -7,7 +7,18 @@
 ## * worktree_id_refuses_a_file_written_back_outside_the_sparse_checkout
 ## * staged_id_of_a_partial_clone_needs_no_missing_blob
 ## * staged_id_of_a_sparse_checkout_is_the_tree_the_commit_records
-## * find_reports_none_found_apart_from_uncomputable
+## * a_scoped_id_computed_from_a_subdirectory_equals_the_top_level_one
+## * a_repository_with_no_index_has_the_empty_tree_and_gets_no_index
+## * the working-tree id reads content, not stat data (racy git) — with and
+##   without a split index
+## * scope_paths_are_literal_whatever_they_look_like
+## * a_sha256_repository_computes_git_tree_sha256_and_refuses_sha1
+## * a_split_index_is_neither_modified_nor_added_to
+## * a_filesystem_monitor_is_not_trusted_for_content
+## * a_modified_nested_repository_has_no_working_tree_id
+## * find_reports_none_found_apart_from_uncomputable — also: the library
+##   refuses an empty or option-like revision, and an unmerged refusal
+##   leaves the user's index byte-identical.
 ## * find_distinguishes_completed_empty_searches_and_unresolved_roots
 ## * find_distinguishes_unreadable_roots_from_empty_searches
 ##
@@ -264,33 +275,45 @@ suite "find":
       # stat check, which Git for Windows does not keep in the same form.
       skip()
     else:
-      let repo = newRepo()
-      defer:
-        cleanup(repo)
-      # Stat data git cannot distinguish: same size, same mtime, same inode;
-      # ctime is not compared under these settings.
-      discard gitIn(repo, ["config", "core.trustctime", "false"])
-      discard gitIn(repo, ["config", "core.checkStat", "minimal"])
-      let f = repo / "f.txt"
-      writeFile(f, "aaaa\n")
-      setLastModificationTime(f, fromUnix(1_700_000_000))
-      discard gitIn(repo, ["add", "f.txt"])
-      writeFile(f, "bbbb\n")
-      setLastModificationTime(f, fromUnix(1_700_000_000))
-      let truth = "git-tree-sha1:" & treeOfFreshRepo([("f.txt", "bbbb\n")])
-      let stale = "git-tree-sha1:" & treeOfFreshRepo([("f.txt", "aaaa\n")])
-      let computed = computeContentId(repo, worktreeState(), caGitTreeSha1)
-      check computed.outcome == coComputed
-      check computed.id == truth
-      # Negative control: the same recipe WITHOUT dating the copy reads the
-      # stat data and names the stale content, so the check above is a real one.
-      let scratch = scratchDir()
-      defer:
-        cleanup(scratch)
-      copyFile(repo / ".git" / "index", scratch / "index")
-      check git(repo, ["add", "--update"], indexFile = scratch / "index").ok
-      let naive = git(repo, ["write-tree"], indexFile = scratch / "index")
-      check "git-tree-sha1:" & singleLine(naive.stdout) == stale
+      # With and without a split index (core.splitIndex), where the copy of
+      # the index holds its entries in a shared index it only links to.
+      for split in [false, true]:
+        checkpoint "split index: " & $split
+        let repo = newRepo()
+        defer:
+          cleanup(repo)
+        # Stat data git cannot distinguish: same size, same mtime, same inode;
+        # ctime is not compared under these settings.
+        discard gitIn(repo, ["config", "core.trustctime", "false"])
+        discard gitIn(repo, ["config", "core.checkStat", "minimal"])
+        if split:
+          discard gitIn(repo, ["config", "core.splitIndex", "true"])
+        let f = repo / "f.txt"
+        writeFile(f, "aaaa\n")
+        setLastModificationTime(f, fromUnix(1_700_000_000))
+        discard gitIn(repo, ["add", "f.txt"])
+        if split:
+          discard gitIn(repo, ["update-index", "--split-index"])
+          var shared = false
+          for kind, path in walkDir(repo / ".git"):
+            shared = shared or path.extractFilename.startsWith("sharedindex.")
+          require shared
+        writeFile(f, "bbbb\n")
+        setLastModificationTime(f, fromUnix(1_700_000_000))
+        let truth = "git-tree-sha1:" & treeOfFreshRepo([("f.txt", "bbbb\n")])
+        let stale = "git-tree-sha1:" & treeOfFreshRepo([("f.txt", "aaaa\n")])
+        let computed = computeContentId(repo, worktreeState(), caGitTreeSha1)
+        check computed.outcome == coComputed
+        check computed.id == truth
+        # Negative control: the same recipe WITHOUT dating the copy reads the
+        # stat data and names the stale content, so the check above is a real one.
+        let scratch = scratchDir()
+        defer:
+          cleanup(scratch)
+        copyFile(repo / ".git" / "index", scratch / "index")
+        check git(repo, ["add", "--update"], indexFile = scratch / "index").ok
+        let naive = git(repo, ["write-tree"], indexFile = scratch / "index")
+        check "git-tree-sha1:" & singleLine(naive.stdout) == stale
 
   test "worktree_id_of_a_sparse_checkout_refuses_absent_files_in_scope":
     # Content-Id §2, §3: every skip-worktree entry within scope leaves the
@@ -460,6 +483,312 @@ suite "find":
       check staged.id ==
         "git-tree-sha1:" & gitIn(repo, ["rev-parse", "HEAD^{tree}"]).strip()
 
+  test "a_scoped_id_computed_from_a_subdirectory_equals_the_top_level_one":
+    # Content-Id §4.1, Standard §3.2.1: scope paths are repo-relative, so
+    # where the caller stands inside the repository does not change what
+    # they name. `f.txt` from `sub/` is the top-level `f.txt`, never
+    # `sub/f.txt` (the control: the two ids differ).
+    let repo = newRepo()
+    defer:
+      cleanup(repo)
+    createDir(repo / "sub")
+    writeFile(repo / "f.txt", "top\n")
+    writeFile(repo / "sub" / "f.txt", "sub\n")
+    commitAll(repo, "base")
+    writeFile(repo / "f.txt", "top, changed\n")
+    writeFile(repo / "sub" / "f.txt", "sub, changed\n")
+    discard gitIn(repo, ["add", "sub/f.txt"])
+    for state in [commitState("HEAD"), stagedState(), worktreeState()]:
+      for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+        checkpoint $state.kind & " " & $algorithm
+        let top = computeContentId(repo, state, algorithm, ["f.txt"])
+        let fromSub = computeContentId(repo / "sub", state, algorithm, ["f.txt"])
+        let other = computeContentId(repo, state, algorithm, ["sub/f.txt"])
+        check top.outcome == coComputed
+        check fromSub.outcome == coComputed
+        check other.outcome == coComputed
+        check fromSub.id == top.id
+        check fromSub.toplevel == top.toplevel
+        check top.id != other.id
+
+  test "a_repository_with_no_index_has_the_empty_tree_and_gets_no_index":
+    # A repository nothing was ever added to has no index file: nothing is
+    # tracked, so the staged and the working-tree states are the empty tree
+    # in the repository's own object format (Content-Id §4.1), and the empty
+    # manifest (§4.2). An untracked file changes neither. The computation
+    # must not create `.git/index` in the user's repository.
+    for objectFormat in ["sha1", "sha256"]:
+      let repo = newRepo(objectFormat)
+      defer:
+        cleanup(repo)
+      writeFile(repo / "untracked.txt", "untracked\n")
+      require not fileExists(repo / ".git" / "index")
+      let emptyTree = gitIn(repo, ["hash-object", "-t", "tree", "--stdin"]).strip()
+      let treeId = "git-tree-" & objectFormat & ":" & emptyTree
+      let emptyManifest = "manifest-v1-sha256:" & sha256Hex("")
+      for state in [stagedState(), worktreeState()]:
+        checkpoint objectFormat & " " & $state.kind
+        let native = computeContentId(repo, state)
+        check native.outcome == coComputed
+        check native.id == treeId
+        let manifest = computeContentId(repo, state, caManifestV1Sha256)
+        check manifest.outcome == coComputed
+        check manifest.id == emptyManifest
+        check not fileExists(repo / ".git" / "index")
+
+  test "scope_paths_are_literal_whatever_they_look_like":
+    # Standard §3.2.1, Content-Id §4.1: a scope path names that file or the
+    # subtree beneath it, by whole components, and nothing else. A name that
+    # reads as a glob (`a*`, `a?`), as pathspec magic (`:foo`, `:(glob)x`)
+    # or as a prefix of its neighbours (`src/d` beside `src/d.c` and
+    # `src/db`) selects only itself, and inherited glob or case-folding
+    # pathspec settings change nothing. Each expected id is the tree of a
+    # fresh repository holding only the in-scope files.
+    when not defined(windows): # `*`, `?` and `:` are not Windows file names
+      let files = {
+        "a*": "star\n",
+        "ab": "ab\n",
+        "a?": "question\n",
+        "ac": "ac\n",
+        ":foo": "colon\n",
+        "foo": "foo\n",
+        ":(glob)x": "magic\n",
+        "x": "x\n",
+        "src/d/f.c": "d\n",
+        "src/d.c": "d.c\n",
+        "src/db/a.c": "db\n",
+      }
+      let repo = newRepo()
+      defer:
+        cleanup(repo)
+      for (path, content) in files:
+        createDir((repo / path).parentDir)
+        writeFile(repo / path, content)
+      commitAll(repo, "base")
+      for (path, content) in files:
+        writeFile(repo / path, "changed " & content) # a working-tree change
+      for scope in ["a*", "a?", ":foo", ":(glob)x", "src/d"]:
+        var inScope: seq[(string, string)]
+        for (path, content) in files:
+          if path == scope or path.startsWith(scope & "/"):
+            inScope.add (path, "changed " & content)
+        require inScope.len == 1
+        let expected = "git-tree-sha1:" & treeOfFreshRepo(inScope)
+        for inherited in ["", "GIT_GLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"]:
+          checkpoint scope & " with " & inherited & "=1"
+          if inherited.len > 0:
+            putEnv(inherited, "1")
+          try:
+            let computed = computeContentId(repo, worktreeState(), [scope])
+            check computed.outcome == coComputed
+            check computed.id == expected
+            check computed.problem == ""
+          finally:
+            if inherited.len > 0:
+              delEnv(inherited)
+
+  test "a_sha256_repository_computes_git_tree_sha256_and_refuses_sha1":
+    # Content-Id §4.1 and §5: in a SHA-256 repository the tree ids are
+    # git-tree-sha256, the working tree's id is the tree a commit of it
+    # records, the manifest is the one any repository holding the same files
+    # gives (it is VCS-independent, §4.2), and the other object format's
+    # algorithm cannot be computed here: no id, not a failure. The same holds
+    # the other way round in a SHA-1 repository.
+    var repos: array[2, string]
+    for i, objectFormat in ["sha1", "sha256"]:
+      let repo = newRepo(objectFormat)
+      repos[i] = repo
+      createDir(repo / "src")
+      writeFile(repo / "src" / "a.c", "int a;\n")
+      writeFile(repo / "README", "readme\n")
+      commitAll(repo, "base")
+      writeFile(repo / "src" / "a.c", "int a = 1;\n")
+    defer:
+      for repo in repos:
+        cleanup(repo)
+    let (sha1Repo, sha256Repo) = (repos[0], repos[1])
+    let format = repositoryTreeAlgorithm(sha256Repo)
+    check format.ok
+    check format.algorithm == caGitTreeSha256
+    check repositoryTreeAlgorithm(sha1Repo).algorithm == caGitTreeSha1
+
+    let worktree = computeContentId(sha256Repo, worktreeState())
+    let manifest = computeContentId(sha256Repo, worktreeState(), caManifestV1Sha256)
+    let sha1Manifest = computeContentId(sha1Repo, worktreeState(), caManifestV1Sha256)
+    check worktree.outcome == coComputed
+    check worktree.algorithm == caGitTreeSha256
+    check manifest.outcome == coComputed
+    check sha1Manifest.outcome == coComputed
+    check manifest.id == sha1Manifest.id
+    commitAll(sha256Repo, "the working tree")
+    check worktree.id == "git-tree-sha256:" & treeOf(sha256Repo, "HEAD")
+    check manifest.id ==
+      computeContentId(sha256Repo, commitState("HEAD"), caManifestV1Sha256).id
+
+    for (repo, other) in [(sha256Repo, caGitTreeSha1), (sha1Repo, caGitTreeSha256)]:
+      for state in [commitState("HEAD"), stagedState(), worktreeState()]:
+        checkpoint $other & " " & $state.kind & " in " & repo
+        let cannot = computeContentId(repo, state, other)
+        check cannot.outcome == coCannotCompute
+        check cannot.id == ""
+        check cannot.algorithm == other
+
+  test "a_split_index_is_neither_modified_nor_added_to":
+    # Content-Id §4.1 computes in a copy of the index. Under a split index
+    # (`core.splitIndex`, git-update-index(1) "--split-index") that copy
+    # names a `sharedindex.<id>` in the git directory, and git may write a
+    # new shared index, and expire old ones, whenever it writes an index.
+    # The computation must leave the git directory's files and their bytes
+    # as they were, for the staged and the working-tree state alike.
+    let repo = newRepo()
+    defer:
+      cleanup(repo)
+    discard gitIn(repo, ["config", "core.splitIndex", "true"])
+    # Settings that make every index write a new shared index and remove
+    # each one no longer linked to at once (git-config(1), `splitIndex.*`):
+    # a computation that writes its copy as a split index would then remove
+    # the user's shared index and leave the user's index unreadable.
+    discard gitIn(repo, ["config", "splitIndex.maxPercentChange", "0"])
+    discard gitIn(repo, ["config", "splitIndex.sharedIndexExpire", "now"])
+    writeFile(repo / "a.txt", "a\n")
+    writeFile(repo / "b.txt", "b\n")
+    commitAll(repo, "base")
+    discard gitIn(repo, ["update-index", "--split-index"])
+    writeFile(repo / "a.txt", "a, staged\n")
+    discard gitIn(repo, ["add", "a.txt"])
+    writeFile(repo / "b.txt", "b, in the working tree\n")
+    for kind, path in walkDir(repo / ".git"):
+      if kind == pcFile:
+        ageTree(path, 3600)
+    proc gitDirFiles(): seq[(string, string, Time)] =
+      # Every file's name and bytes, and its date unless it is a shared
+      # index: git re-dates the shared index it reads on every read, so that
+      # an index still in use never expires (read-cache.c,
+      # `freshen_shared_index`), which `git status` does too. A new, a
+      # rewritten or an expired shared index still shows.
+      for kind, path in walkDir(repo / ".git"):
+        if kind == pcFile:
+          let name = path.extractFilename
+          let date =
+            if name.startsWith("sharedindex."):
+              Time()
+            else:
+              getLastModificationTime(path)
+          result.add (name, readFile(path), date)
+      result.sort()
+
+    let before = gitDirFiles()
+    var shared = 0
+    for (name, _, _) in before:
+      if name.startsWith("sharedindex."):
+        inc shared
+    require shared > 0
+    for state in [stagedState(), worktreeState()]:
+      for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+        checkpoint $state.kind & " " & $algorithm
+        let computed = computeContentId(repo, state, algorithm)
+        check computed.outcome == coComputed
+        check gitDirFiles() == before
+    check gitIn(repo, ["status", "--porcelain"]).len > 0 # the index still reads
+    # The control: git itself, writing this index, does change the files.
+    discard gitIn(repo, ["add", "b.txt"])
+    check gitDirFiles() != before
+
+  test "a_filesystem_monitor_is_not_trusted_for_content":
+    # Content-Id §4.1 reads the working tree's content. A filesystem monitor
+    # (core.fsmonitor, git-config(1); the hook protocol is githooks(5)
+    # "fsmonitor-watchman") lets git mark index entries valid without
+    # looking at their files, so a monitor that misses an edit hides it. The
+    # computation must not consult one. The control: with this silent
+    # monitor `git status` itself reports no change.
+    when defined(windows):
+      skip() # the monitor here is a POSIX shell script
+    else:
+      let repo = newRepo()
+      defer:
+        cleanup(repo)
+      writeFile(repo / "f.txt", "before\n")
+      # Dated well before the index, so the entry is not racily clean and
+      # git keeps the monitor's word for it.
+      setLastModificationTime(repo / "f.txt", fromUnix(1_600_000_000))
+      commitAll(repo, "base")
+      let hook = repo / ".git" / "silent-fsmonitor"
+      writeFile(hook, "#!/bin/sh\nexit 0\n") # version 1: no path has changed
+      setFilePermissions(hook, {fpUserRead, fpUserWrite, fpUserExec})
+      discard gitIn(repo, ["config", "core.fsmonitor", hook])
+      discard gitIn(repo, ["config", "core.fsmonitorHookVersion", "1"])
+      discard gitIn(repo, ["update-index", "--fsmonitor"])
+      discard gitIn(repo, ["status", "--porcelain"])
+      discard gitIn(repo, ["update-index", "--fsmonitor-valid", "f.txt"])
+      writeFile(repo / "f.txt", "after, unseen by the monitor\n")
+      require gitIn(repo, ["status", "--porcelain"]) == ""
+      let truth =
+        "git-tree-sha1:" & treeOfFreshRepo(
+          [("f.txt", "after, unseen by the monitor\n")]
+        )
+      for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+        checkpoint $algorithm
+        let computed = computeContentId(repo, worktreeState(), algorithm)
+        check computed.outcome == coComputed
+        check computed.id != computeContentId(repo, commitState("HEAD"), algorithm).id
+        if algorithm == caGitTreeSha1:
+          check computed.id == truth
+
+  test "a_modified_nested_repository_has_no_working_tree_id":
+    # Content-Id §3: a nested repository is identified by its checked-out
+    # revision alone (§4), so a tracked change inside it leaves the working
+    # tree with no content id, naming the nested repository; a scope without
+    # it still has one. An untracked file inside it is not modified content,
+    # and a change committed inside it is a new revision the id records.
+    let scratch = scratchDir("tcert-submodule-")
+    defer:
+      cleanup(scratch)
+    let upstream = scratch / "dep"
+    createDir(upstream)
+    discard gitIn(upstream, ["init", "-q"])
+    writeFile(upstream / "dep.c", "int dep;\n")
+    commitAll(upstream, "dep")
+    let repo = scratch / "repo"
+    createDir(repo)
+    discard gitIn(repo, ["init", "-q"])
+    writeFile(repo / "main.c", "int main;\n")
+    commitAll(repo, "main")
+    discard gitIn(
+      repo,
+      [
+        "-c", "protocol.file.allow=always", "submodule", "add", "-q", upstream,
+        "vendor/dep",
+      ],
+    )
+    commitAll(repo, "add the submodule")
+    let clean = computeContentId(repo, worktreeState())
+    check clean.outcome == coComputed
+    check clean.id == "git-tree-sha1:" & treeOf(repo, "HEAD")
+
+    writeFile(repo / "vendor" / "dep" / "dep.c", "int dep = 1;\n")
+    for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+      checkpoint $algorithm
+      let modified = computeContentId(repo, worktreeState(), algorithm)
+      check modified.outcome == coNoContentId
+      check modified.id == ""
+      check modified.refusals ==
+        @[Refusal(condition: ncSubmoduleModified, paths: @["vendor/dep"])]
+      check computeContentId(repo, worktreeState(), algorithm, ["main.c"]).outcome ==
+        coComputed
+
+    discard gitIn(repo / "vendor" / "dep", ["checkout", "--", "dep.c"])
+    writeFile(repo / "vendor" / "dep" / "scratch.txt", "scratch\n")
+    check computeContentId(repo, worktreeState()) == clean
+
+    writeFile(repo / "vendor" / "dep" / "dep.c", "int dep = 2;\n")
+    discard gitIn(repo / "vendor" / "dep", ["commit", "-q", "-am", "edit"])
+    let moved = computeContentId(repo, worktreeState())
+    check moved.outcome == coComputed
+    check moved.id != clean.id
+    let movedTree = moved.id.split(':', 1)[1]
+    check gitIn(repo, ["rev-parse", movedTree & ":vendor/dep"]).strip() ==
+      gitIn(repo / "vendor" / "dep", ["rev-parse", "HEAD"]).strip()
+
   test "find_reports_none_found_apart_from_uncomputable":
     let dir = scratchDir()
     defer:
@@ -515,6 +844,14 @@ suite "find":
     check run.exitCode == 2
     run = runCliProcess(["find", "--commit", "--all"], env, cwd = repo)
     check run.exitCode == 64
+    # The CLI parser stops `--all` above; the library refuses an empty or
+    # option-like revision itself, so git never reads it as an option.
+    for revision in ["", "--all", "-h"]:
+      checkpoint "commitState(" & revision & ")"
+      let computed = computeContentId(repo, commitState(revision))
+      check computed.outcome == coFailed
+      check computed.id == ""
+      check ("`" & revision & "` is not a revision") in computed.problem
     run = runCliProcess(
       ["find", "--worktree", "--algorithm", "git-tree-sha256"], env, cwd = repo
     )
@@ -560,10 +897,21 @@ suite "find":
       ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "merge", "-q", "side"],
       repo,
     )
+    # The refusal leaves the user's index as it found it: the computation
+    # must not resolve the conflict (`add --update`) in it.
+    let unmergedIndex = readFile(repo / ".git" / "index")
     for state in ["--staged", "--worktree"]:
       run = runCliProcess(["find", state], env, cwd = repo)
       check run.exitCode == 2
       check "unmerged entries: f" in run.errors
+      check readFile(repo / ".git" / "index") == unmergedIndex
+    for state in [stagedState(), worktreeState()]:
+      let computed = computeContentId(repo, state)
+      check computed.outcome == coNoContentId
+      check computed.id == ""
+      check computed.refusals == @[Refusal(condition: ncUnmerged, paths: @["f"])]
+      check readFile(repo / ".git" / "index") == unmergedIndex
+    check not fileExists(repo / ".git" / "index.lock")
 
     # Usage errors have their own status and precede content-id computation.
     for args in [
