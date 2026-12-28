@@ -1,4 +1,4 @@
-## A small program ``t_process`` starts through ``git.runProcess``, so the
+## A small program ``t_process`` starts through ``git_process.runProcess``, so the
 ## same process tests run on POSIX and on Windows, where ``/bin/sh`` does not
 ## exist. It is a real child process, not a mock: each mode does one thing a
 ## real ``git`` (or a helper ``git`` starts) does.

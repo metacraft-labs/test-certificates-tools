@@ -32,6 +32,10 @@ test: build
         failed+=("$name")
       fi
     done
+    echo "=== t_js_recipe (JavaScript)"
+    if ! just test-js; then
+      failed+=("t_js_recipe (JavaScript)")
+    fi
     if [ "${#failed[@]}" -gt 0 ]; then
       echo "FAILED: ${failed[*]}" >&2
       exit 1
@@ -39,9 +43,20 @@ test: build
     echo "all test files passed"
 
 # ci-test-audit: covered-by test, which runs every tests/t_*.nim
-# Run one test file: `just test-one t_put`.
+# Run one test file: `just test-one t_put`. `t_js_recipe` runs twice, as a
+# native build and as the JavaScript build `test-js` makes.
 test-one name: build
     TEST_CERTIFICATES_BIN="$PWD/{{ bin }}" nim c -r --hints:off -o:build/tests/{{ name }} tests/{{ name }}.nim
+    if [ "{{ name }}" = t_js_recipe ]; then just test-js; fi
+
+# ci-test-audit: covered-by test, which runs it after the native test files
+# Build tests/t_js_recipe.nim for JavaScript and run it under node: the
+# content-id recipe on the target an Electron host uses, where the host
+# supplies the git runner and the file access.
+test-js:
+    mkdir -p build/tests
+    nim js -d:nodejs --hints:off -o:build/tests/t_js_recipe.js tests/t_js_recipe.nim
+    node build/tests/t_js_recipe.js
 
 # All linters and checks.
 lint: lint-nim lint-nix
@@ -60,6 +75,11 @@ lint-nim:
     for f in src/test_certificates.nim src/test_certificates_cli.nim tests/t_*.nim tests/process_helper.nim; do \
       nim check --hints:off --os:macosx --cpu:arm64 "$f"; \
     done
+    # The content-id recipe compiles for JavaScript, where a host (an Electron
+    # application) supplies the git runner and the file access itself.
+    nim check --hints:off --backend:js --warningAsError:UnusedImport:on src/test_certificates/content_state.nim
+    nim check --hints:off --backend:js --warningAsError:UnusedImport:on src/test_certificates/scopes.nim
+    nim check --hints:off --backend:js --warningAsError:UnusedImport:on tests/t_js_recipe.nim
 
 lint-nix:
     nixfmt --check flake.nix

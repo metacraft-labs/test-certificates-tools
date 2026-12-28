@@ -180,6 +180,13 @@ directory, the copy of the index and its date, existence probes), and its
 value, `ContentIdHost()`, runs the first `git` on `PATH` and uses the
 process's own filesystem.
 
+The content-id computation also compiles for JavaScript (`nim js`), for a
+host such as an Electron application. That build cannot start a process or
+touch files by itself, so the host must supply `runGit` and the `files`
+operations: a computation that lacks one fails with a problem naming the
+missing field. Scoped trees of many trees at once (`scopedTrees`) need a
+temporary directory of the library's own and are refused there.
+
 ### `prune`
 
 ```

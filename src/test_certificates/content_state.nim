@@ -20,8 +20,13 @@
 ## condition and the paths, never answered with an id that omits what the
 ## tests read.
 
-import std/[os, strutils, tempfiles, times]
-import ./[git, content_id, sha256]
+import std/[os, strutils]
+import ./[git, content_id, content_host, sha256]
+export content_host
+
+when not defined(js):
+  import ./content_files
+  export content_files
 
 type
   StateKind* = enum
@@ -49,56 +54,6 @@ type
     refusals*: seq[Refusal]
     problem*: string
 
-  ContentIdFiles* = object
-    ## The file access the recipe performs itself, outside git: the
-    ## temporary directory holding its index copies, the copy of the user's
-    ## index, the date it gives that copy, and the existence probes
-    ## ``headContentIds`` makes. Each field left nil is done with ``std/os``
-    ## (``defaultContentIdFiles``). A field may raise ``CatchableError`` to
-    ## report a failure; the computation then fails with its message, and
-    ## nothing is raised to the caller.
-    ##
-    ## The paths are those the git runner's commands see: the temporary
-    ## directory must be one the runner's git can read and write.
-    createTempDir*: proc(prefix, suffix: string): string {.closure.}
-      ## Create a new, empty directory and answer its path.
-    removeDir*: proc(path: string) {.closure.}
-      ## Remove that directory and everything in it, once the computation
-      ## is done with it.
-    fileExists*: proc(path: string): bool {.closure.}
-      ## Whether ``path`` is an existing file (following symbolic links).
-    dirExists*: proc(path: string): bool {.closure.}
-      ## Whether ``path`` is an existing directory (following symbolic links).
-    symlinkExists*: proc(path: string): bool {.closure.}
-      ## Whether ``path`` is a symbolic link, dangling or not.
-    copyFile*: proc(source, dest: string) {.closure.}
-      ## Copy the file ``source`` to the new file ``dest``, byte for byte.
-    setModificationTime*: proc(path: string, unixSeconds: int64) {.closure.}
-      ## Set the file's modification time to ``unixSeconds`` after the epoch.
-
-  ContentIdHost* = object
-    ## What a content-id computation needs from the program it runs in: the
-    ## seam through which callers that run git through their own process
-    ## host, read files through their own file access, or word refusals
-    ## their own way supply each of them. The default value,
-    ## ``ContentIdHost()``, spawns the first ``git`` on ``PATH``, uses
-    ## ``std/os`` and words refusals as the library does.
-    ##
-    ## The host decides HOW a command runs, never WHAT runs: the library
-    ## still builds every command of the recipe, its ``-c`` settings,
-    ## environment and options included (``GitInvocation``), so no host can
-    ## weaken it. Every git command of a computation goes through
-    ## ``runGit``, and every file operation of its own through ``files``.
-    runGit*: GitRunner
-      ## Runs each git command; nil means ``defaultGitRunner()``. A caller
-      ## with a git of its own passes ``defaultGitRunner(itsGit)``.
-    files*: ContentIdFiles ## The recipe's own file access.
-    refusalTexts*: array[NoContentIdCondition, string]
-      ## Replaces the library's sentence for a refusal condition (its
-      ## ``$condition``: what the state has, and for skip-worktree entries
-      ## the remedy) in the messages ``refusalMessage`` and ``find`` write;
-      ## "" keeps the library's.
-
 const StatDistrustTime* = 1'i64
   ## Seconds since the epoch given to the temporary index before ``git add
   ## --update`` (Content-Id §4.1). ``0`` would mean "unknown" to git, which
@@ -116,44 +71,64 @@ proc worktreeState*(): ContentState =
 proc failed(problem: string): ComputedContentId =
   ComputedContentId(outcome: coFailed, problem: problem)
 
-proc defaultContentIdFiles*(): ContentIdFiles =
-  ## The file access ``ContentIdHost()`` uses: ``std/os`` and
-  ## ``std/tempfiles``, on this process's filesystem.
-  ContentIdFiles(
-    createTempDir: proc(prefix, suffix: string): string =
-      createTempDir(prefix, suffix),
-    removeDir: proc(path: string) =
-      removeDir(path),
-    fileExists: proc(path: string): bool =
-      fileExists(path),
-    dirExists: proc(path: string): bool =
-      dirExists(path),
-    symlinkExists: proc(path: string): bool =
-      symlinkExists(path),
-    copyFile: proc(source, dest: string) =
-      copyFile(source, dest),
-    setModificationTime: proc(path: string, unixSeconds: int64) =
-      setLastModificationTime(path, fromUnix(unixSeconds)),
-  )
-
 proc withDefaults(files: ContentIdFiles): ContentIdFiles =
-  ## ``files``, with ``defaultContentIdFiles``'s procedure for each nil one.
+  ## ``files``, with ``defaultContentIdFiles``'s procedure for each nil one
+  ## in a native build. A JavaScript build has no default file access, so a
+  ## nil field stays nil and the computation that needs it reports it
+  ## (``missingHostField``).
   result = files
-  let std = defaultContentIdFiles()
-  if result.createTempDir == nil:
-    result.createTempDir = std.createTempDir
-  if result.removeDir == nil:
-    result.removeDir = std.removeDir
-  if result.fileExists == nil:
-    result.fileExists = std.fileExists
-  if result.dirExists == nil:
-    result.dirExists = std.dirExists
-  if result.symlinkExists == nil:
-    result.symlinkExists = std.symlinkExists
-  if result.copyFile == nil:
-    result.copyFile = std.copyFile
-  if result.setModificationTime == nil:
-    result.setModificationTime = std.setModificationTime
+  when not defined(js):
+    let std = defaultContentIdFiles()
+    if result.createTempDir == nil:
+      result.createTempDir = std.createTempDir
+    if result.removeDir == nil:
+      result.removeDir = std.removeDir
+    if result.fileExists == nil:
+      result.fileExists = std.fileExists
+    if result.dirExists == nil:
+      result.dirExists = std.dirExists
+    if result.symlinkExists == nil:
+      result.symlinkExists = std.symlinkExists
+    if result.copyFile == nil:
+      result.copyFile = std.copyFile
+    if result.setModificationTime == nil:
+      result.setModificationTime = std.setModificationTime
+
+proc missingHostField(
+    host: ContentIdHost, files: ContentIdFiles, probes: bool
+): string =
+  ## The first ``ContentIdHost`` field a computation needs that is nil after
+  ## the defaults, or "". Only a JavaScript build can lack one: it cannot
+  ## spawn git or touch the filesystem by itself. ``probes`` asks for the
+  ## existence probes ``headContentIds`` makes instead of the recipe's file
+  ## operations.
+  when defined(js):
+    if host.runGit == nil:
+      return "runGit"
+    if probes:
+      if files.fileExists == nil:
+        return "files.fileExists"
+      if files.dirExists == nil:
+        return "files.dirExists"
+      if files.symlinkExists == nil:
+        return "files.symlinkExists"
+    else:
+      if files.createTempDir == nil:
+        return "files.createTempDir"
+      if files.removeDir == nil:
+        return "files.removeDir"
+      if files.fileExists == nil:
+        return "files.fileExists"
+      if files.copyFile == nil:
+        return "files.copyFile"
+      if files.setModificationTime == nil:
+        return "files.setModificationTime"
+  ""
+
+proc missingHostProblem(field: string): string =
+  "this build has no default for ContentIdHost." & field &
+    ": the host must supply it (a JavaScript build cannot run git or touch " &
+    "files by itself)"
 
 proc gitContext*(host: ContentIdHost): GitContext =
   ## The ``GitContext`` that runs commands through ``host``, for the lower
@@ -477,6 +452,9 @@ proc computeImpl(
 ): ComputedContentId =
   let context = gitContext(host)
   let files = host.files.withDefaults()
+  let missing = missingHostField(host, files, probes = false)
+  if missing.len > 0:
+    return failed(missingHostProblem(missing))
   for path in scope:
     let problem = scopePathProblem(path)
     if problem.len > 0:
@@ -733,6 +711,9 @@ proc headContentIds*(
   ## Every git command and existence probe goes through ``host``.
   let context = gitContext(host)
   let files = host.files.withDefaults()
+  let missing = missingHostField(host, files, probes = true)
+  if missing.len > 0:
+    return HeadContentIds(problem: missingHostProblem(missing))
   for scope in scopes:
     if scope.len == 0:
       return HeadContentIds(problem: "an explicit scope needs at least one path")

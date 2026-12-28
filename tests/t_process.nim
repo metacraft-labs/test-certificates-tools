@@ -1,4 +1,4 @@
-## process: ``git.runProcess``, the one place this package starts a process,
+## process: ``git_process.runProcess``, the one place this package starts a process,
 ## against real children: ``/bin/sh`` on POSIX, and on every platform
 ## ``tests/process_helper.nim``, a small program this file compiles first (see
 ## its header for what each mode does). No mocks.

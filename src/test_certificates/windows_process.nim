@@ -1,4 +1,4 @@
-## Starting a process on Windows, for ``git.runProcess``.
+## Starting a process on Windows, for ``git_process.runProcess``.
 ##
 ## Nim's ``osproc.startProcess`` is not used, for three reasons that each
 ## break the pre-push hook's time budget (Tooling §4.3) or its hygiene:
@@ -252,7 +252,8 @@ when defined(windows):
     WinOutputSink* = proc(data: openArray[char]): bool {.closure.}
       ## See ``git.OutputSink``.
 
-    WinRun* = object ## What ``runWindowsProcess`` did; ``git.runProcess`` maps it.
+    WinRun* = object
+      ## What ``runWindowsProcess`` did; ``git_process.runProcess`` maps it.
       started*: bool
       exitCode*: int
       stdout*, stderr*: string
@@ -408,7 +409,7 @@ when defined(windows):
       onStdout: WinOutputSink,
   ): WinRun =
     ## Run ``exe`` with exactly ``env`` as its environment; see the module
-    ## comment and ``git.runProcess`` for the contract.
+    ## comment and ``git_process.runProcess`` for the contract.
     let path = searchWindowsPath(exe)
     if path.len == 0:
       return WinRun(

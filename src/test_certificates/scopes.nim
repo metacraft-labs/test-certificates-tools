@@ -31,7 +31,9 @@
 ## each distinct set of entries is then turned into its scoped tree by the
 ## same recipe ``find --paths`` uses (``content_state.scopedTreeOf``).
 
-import std/[algorithm, os, sets, strutils, tables, tempfiles]
+import std/[algorithm, os, sets, strutils, tables]
+when not defined(js):
+  import std/tempfiles
 import ./[git, content_id, content_state]
 
 const
@@ -151,6 +153,29 @@ proc parseTree(
     at = nul + idLen + 1
   result.ok = true
 
+proc makeScratch(): tuple[dir, problem: string] =
+  ## A new temporary directory for the scoped trees' index files, or the
+  ## problem. A JavaScript build has no file access of its own, so there it
+  ## is always the problem.
+  when defined(js):
+    (
+      "",
+      "scoped trees need a temporary directory, which a JavaScript build cannot create",
+    )
+  else:
+    try:
+      (createTempDir("test-certificates-", "-scopes"), "")
+    except OSError as err:
+      ("", "could not create a temporary directory for scoped trees: " & err.msg)
+
+proc dropScratch(dir: string) =
+  ## Removes the directory ``makeScratch`` made, once the trees are written.
+  when not defined(js):
+    try:
+      removeDir(dir)
+    except OSError:
+      discard # A leftover temporary directory is not this call's failure.
+
 proc scopedTrees*(
     dir: string,
     hexLen: int,
@@ -241,18 +266,12 @@ proc scopedTrees*(
     pending = next
 
   # One scoped tree per distinct in-scope content.
-  var scratch: string
-  try:
-    scratch = createTempDir("test-certificates-", "-scopes")
-  except OSError as err:
-    return ScopedTrees(
-      problem: "could not create a temporary directory for scoped trees: " & err.msg
-    )
+  let made = makeScratch()
+  if made.problem.len > 0:
+    return ScopedTrees(problem: made.problem)
+  let scratch = made.dir
   defer:
-    try:
-      removeDir(scratch)
-    except OSError:
-      discard # A leftover temporary directory is not this call's failure.
+    dropScratch(scratch)
   var byContent = initTable[string, string]()
   var n = 0
   for r, root in roots:

@@ -16,10 +16,14 @@ them by section.
 | `toml`            | A strict TOML 1.0 reader. Accepts every rendering the conformance suite uses; refuses redefinitions and malformed text. Numbers and date-times are kept raw.                                                                                                                                                  |
 | `content_id`      | Content-id form (Content-Id §1), never repaired; `manifest-v1-sha256` over explicit entries (§4.2).                                                                                                                                                                                                           |
 | `certificate`     | Parse a record, rebuild its canonical payload (Canonical-Payload §2–§4), name it (Transport §2.2), tell signed from unsigned.                                                                                                                                                                                 |
-| `git`             | Run git with stdout and stderr apart, servicing stdin and both outputs together so a large `cat-file --batch` cannot deadlock; output streamed to a sink on request; a time limit that stops the child and everything it started. No shell.                                                                   |
-| `windows_process` | The Windows half of `git.runProcess`: `CreateProcessW` with an explicit handle list, a kill-on-close Job Object, overlapped named pipes and a deadline, MSVC argument quoting.                                                                                                                                |
+| `git_command`     | Git commands as data, for every target, JavaScript included: what to run (`GitInvocation`, built only by `gitInvocation`, with every `-c` setting and environment variable), what came back (`GitRun`, `GitStep`), and the `GitRunner` that connects them.                                                    |
+| `git_process`     | Native builds only: run git with stdout and stderr apart, servicing stdin and both outputs together so a large `cat-file --batch` cannot deadlock; output streamed to a sink on request; a time limit that stops the child and everything it started. No shell. `defaultGitRunner`.                           |
+| `git`             | Re-exports both, and runs each command as a `GitContext` says: through its `runner`, or, natively, by spawning git. A JavaScript build without a runner answers that none was supplied.                                                                                                                       |
+| `windows_process` | The Windows half of `git_process.runProcess`: `CreateProcessW` with an explicit handle list, a kill-on-close Job Object, overlapped named pipes and a deadline, MSVC argument quoting.                                                                                                                        |
 | `work_refs`       | The names of the private work and fetch refs (host, pid, time), and the cleanup of those a crashed run left behind.                                                                                                                                                                                           |
 | `content_state`   | The content id of a commit, the index being committed, or the working tree, in a temporary index (Content-Id §4.1, §5), with the §3 refusals.                                                                                                                                                                 |
+| `content_host`    | `ContentIdHost` and `ContentIdFiles`: how a computation runs git, the file operations of its own, the wording of refusals. Plain data, for every target.                                                                                                                                                      |
+| `content_files`   | Native builds only: `defaultContentIdFiles`, the `std/os` file access `ContentIdHost()` uses.                                                                                                                                                                                                                 |
 | `roots`           | Root resolution (Transport §2.1) as a pure function of platform, environment and account; the uid or the Windows SID of this process.                                                                                                                                                                         |
 | `layout`          | The naming conventions writers, readers and pruners share.                                                                                                                                                                                                                                                    |
 | `put`             | The atomic writer (Transport §2.3), including the system-root no-follow writer and the retry after a prune.                                                                                                                                                                                                   |
@@ -246,7 +250,7 @@ ignores the tool's status and drains what is left of the input, so even a
 crash that no handler sees (a signal) lets the push go on.
 
 **The time budget.** `PushOptions.timeoutMs` bounds everything `pushNotes`
-does over the network; `git.runProcess(timeoutMs)` stops a git that outlives
+does over the network; `git_process.runProcess(timeoutMs)` stops a git that outlives
 it together with everything it started, and does not wait for its pipes to
 close, because a remote helper (`ssh`, or `sleep` behind the tests' `ext::`
 remote) that survived the stop could hold them open. A process that had
@@ -315,7 +319,7 @@ Deleting a private ref afterwards is outside the deadline and cannot fetch.
   directly. Should assigning the job fail (a parent job that forbids
   breakaway before Windows 8), the run goes on and a stop ends `git` alone.
 
-**Starting processes.** `git.runProcess` starts its child itself rather than
+**Starting processes.** `git_process.runProcess` starts its child itself rather than
 through Nim's `osproc.startProcess`, on every platform.
 
 - **POSIX** (`fork` and `execve`). `startProcess` creates its pipes without

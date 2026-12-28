@@ -179,6 +179,9 @@
               pkgs.openssh
               pkgs.coreutils
               pkgs.nixfmt
+              # node: runs the JavaScript build of the content-id recipe
+              # (tests/t_js_recipe.nim), the target an Electron host uses.
+              pkgs.nodejs
             ]
             # acl: `setfacl` for the ACL fixtures. util-linux: `unshare` and
             # `setpriv`, with which the permission tests become root in a user

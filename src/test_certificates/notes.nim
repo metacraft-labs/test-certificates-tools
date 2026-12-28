@@ -166,7 +166,7 @@ type
       ## over the network: every push attempt, the fetches between them and
       ## the backoff, and the merges between them, which read notes a partial
       ## clone may have to fetch. 0 is no limit. A git command still running when the
-      ## budget runs out is stopped (POSIX; see ``git.runProcess``) and the
+      ## budget runs out is stopped (POSIX; see ``git_process.runProcess``) and the
       ## push reported as failed. A ``pre-push`` hook sets one so that a
       ## remote that does not answer cannot hold the user's push hostage.
     gitExe*: string
