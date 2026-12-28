@@ -118,10 +118,19 @@ cannot check that, because it knows no repository. A producer calls
 `rootInsideRepository(root, repository, host)` before it delivers. It reports
 a root that is the directory the tests ran in, the top level of its working
 tree (asked of git through the `ContentIdHost`), or a directory below either.
-`rootInsideTree` and `pathIsInside` are the same check over paths. Symbolic
-links are resolved on Linux and macOS, but not on Windows, where a root
-reached through a link or junction into the repository is not caught. Case is
-ignored on Windows and macOS.
+`rootInsideTree` and `pathIsInside` are the same check over paths.
+Symbolic links are resolved, and on Windows junctions too, so a root reached
+through one into the repository is caught. Paths are compared one component
+at a time: `/x/repo-certs` is not inside `/x/repo`. Case is ignored where the
+file system holding the repository ignores it: a Linux directory with the
+`casefold` attribute, a case-insensitive macOS volume, and Windows except in
+a directory with per-directory case sensitivity. Where the library cannot
+find out, it ignores case, so it may refuse a root that differs from the
+repository only in case. Names are folded with Unicode simple case folding.
+Whatever the difference between two spellings, case or Unicode normalisation,
+they are one name when the root's spelling, looked up in the directory, finds
+the very entry the repository's names. Where that lookup cannot be made, two
+spellings that differ only in normalisation are different names.
 
 `putOwnSignedCertificate(root, bytes, system = false): PutResult` is the
 signing writer, for a producer delivering a certificate whose signature it

@@ -20,8 +20,11 @@ before this file was started are in the git history.
   and file access. The native defaults are not compiled into a JavaScript
   build, and a host field left unset is refused by name.
 - `rootInsideRepository`, `rootInsideTree` and `pathIsInside`: a producer's
-  check that a store root is not inside the working tree its tests ran in.
-  On Windows it does not resolve symbolic links or junctions.
+  check that a store root is not inside the working tree its tests ran in
+  (Transport §2). Symbolic links, and on Windows junctions, are resolved.
+  Case is ignored where the repository's file system ignores it, or cannot
+  say whether it does, and two spellings that name the same entry (a file
+  system that ignores case or Unicode normalisation) are one name.
 - `find` returns, with each candidate, the bytes it read (`Candidate.bytes`),
   so a caller need not read the record again by path.
 - `listContentDirs`: the content directories of one algorithm in a store
