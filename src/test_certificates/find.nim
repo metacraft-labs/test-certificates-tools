@@ -213,6 +213,10 @@ type FindQuery* = object
     state*: ContentState
     algorithm*: string ## "" means the repository's ``git-tree-*``.
     paths*: seq[string] ## The scope; empty for the whole repository.
+    host*: ContentIdHost
+      ## How the content id is computed and its refusals worded
+      ## (``content_state.ContentIdHost``); the default value runs git from
+      ## ``PATH``.
 
 proc find*(roots: StoreRoots, query: FindQuery): FindReport =
   ## Tooling §2 ``find``: compute the content id if a state was given, then
@@ -227,7 +231,7 @@ proc find*(roots: StoreRoots, query: FindQuery): FindReport =
     return findById(roots, query.contentId)
   var computed: ComputedContentId
   if query.algorithm.len == 0:
-    computed = computeContentId(query.repository, query.state, query.paths)
+    computed = computeContentId(query.repository, query.state, query.paths, query.host)
   else:
     let (known, algorithm) = lookupAlgorithm(query.algorithm)
     if not known:
@@ -235,13 +239,15 @@ proc find*(roots: StoreRoots, query: FindQuery): FindReport =
       result.problems.add "`" & query.algorithm &
         "` is not an algorithm this tool computes (Content-Id §4)"
       return
-    computed = computeContentId(query.repository, query.state, algorithm, query.paths)
+    computed = computeContentId(
+      query.repository, query.state, algorithm, query.paths, query.host
+    )
   if computed.outcome != coComputed:
     result.problems = roots.problems
     result.computed = computed
     var problem = computed.problem
     for refusal in computed.refusals:
-      problem.add "; " & $refusal.condition & ": " & refusal.paths.join(", ")
+      problem.add "; " & refusalMessage(query.host, refusal)
     result.problems.add problem
     return
   result = findById(roots, computed.id)

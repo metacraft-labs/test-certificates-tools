@@ -168,6 +168,18 @@ the report's `outcome` distinguishes `foFound`, `foNone`, `foUncomputable`
 and `foIncomplete`. `computeContentId(repository, state, [algorithm,] scope)` computes an id on
 its own.
 
+A program that runs git through its own process host, or a git of its own,
+passes a `ContentIdHost` (`host` of `computeContentId`, `headContentIds` and
+`repositoryTreeAlgorithm`, `FindQuery.host`). Its `runGit` receives each git
+command as the library built it, a `GitInvocation` with every argument,
+`-c` setting and environment variable the recipe needs, and must run it
+unchanged; `defaultGitRunner(gitExe)` runs one with a given git. Its `files`
+replaces the few file operations the recipe performs itself (the temporary
+directory, the copy of the index and its date, existence probes), and its
+`refusalTexts` rewords the sentence for a refusal condition. The default
+value, `ContentIdHost()`, runs the first `git` on `PATH` and uses the
+process's own filesystem.
+
 ### `prune`
 
 ```

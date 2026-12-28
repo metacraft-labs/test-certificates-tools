@@ -52,13 +52,37 @@ type
     stdout*: string
     failure*: string ## A sentence naming the command and why it failed.
 
+  GitInvocation* = object
+    ## One git command exactly as the library decided it: everything a
+    ## ``GitRunner`` needs to run it. A runner runs it as given; it never
+    ## adds, drops or reorders an argument, since the ``-c`` settings and
+    ## the environment are part of the recipe that makes an answer correct.
+    cwd*: string ## The directory the command runs in.
+    args*: seq[string]
+      ## Every argument after the git executable, the recipe's own ``-c``
+      ## settings included (see ``gitRun``).
+    env*: seq[(string, string)]
+      ## Added to the runner's environment, overriding a variable of the
+      ## same name. Later pairs override earlier ones.
+    input*: string ## Standard input; "" means an empty one.
+    timeoutMs*: int ## 0 means no limit; otherwise stop the command after it.
+
+  GitRunner* = proc(call: GitInvocation): GitRun {.closure.}
+    ## Runs one ``GitInvocation`` and answers what happened, as ``gitRun``
+    ## does: ``started`` false (with ``failure``) when it could not run at
+    ## all, otherwise its exit status, stdout and stderr, apart. For callers
+    ## that run git through their own process host, or a git of their own
+    ## (``defaultGitRunner(gitExe)``). A runner must not raise.
+
   GitContext* = object
     ## How every command of one operation runs, for code that spawns git on
     ## behalf of an operation it does not own (``scopes``, ``content_state``).
     ## The default value is the default git, nothing added, and no limit.
-    gitExe*: string ## As for ``gitRun``.
+    gitExe*: string ## As for ``gitRun``; unused when ``runner`` is set.
     env*: seq[(string, string)] ## Added to each command's environment.
     deadline*: Deadline ## No command outlives it.
+    runner*: GitRunner
+      ## Runs every command instead of spawning ``gitExe``; nil spawns it.
 
 proc deadlineIn*(ms: int): Deadline =
   ## ``ms`` milliseconds from now; no limit when ``ms`` is 0 or less.
@@ -752,6 +776,67 @@ const NoLazyFetch* = ("GIT_NO_LAZY_FETCH", "1")
   ## a git still lazy-fetches, so a caller with a time budget does not rely on
   ## this alone (``GitContext.deadline``).
 
+proc gitInvocation*(
+    cwd: string,
+    args: openArray[string],
+    indexFile = "",
+    input = "",
+    env: openArray[(string, string)] = [],
+    timeoutMs = 0,
+): GitInvocation =
+  ## The command ``gitRun`` runs for these arguments: ``args`` after the
+  ## settings the recipe needs, in the fixed environment above plus ``env``,
+  ## which may override it.
+  ##
+  ## With ``indexFile``, git reads and writes that index instead of the
+  ## repository's, with the split index and the filesystem monitor off for
+  ## the command (both would otherwise make git write outside, or trust state
+  ## from outside, the temporary index), and with every entry's
+  ## ``skip-worktree`` mark kept as the index records it (see below).
+  result = GitInvocation(cwd: cwd, env: @PathspecEnvironment, input: input)
+  result.timeoutMs = timeoutMs
+  if indexFile.len > 0:
+    result.env.add ("GIT_INDEX_FILE", indexFile)
+    result.args.add ["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false"]
+    # In a sparse checkout git CLEARS the skip-worktree mark of every entry
+    # whose file is present while it reads the index, unless
+    # `sparse.expectFilesOutsideOfPatterns` is true (git-config(1),
+    # https://git-scm.com/docs/git-config#Documentation/git-config.txt-sparseexpectFilesOutsideOfPatterns).
+    # A temporary index is only ever used to compute a content id, and a
+    # tracked file written back outside the patterns is exactly the state
+    # Content-Id §3 says has no id: `ls-files -v` must show its mark so that
+    # the recipe refuses, and every other command of the recipe (`add
+    # --update`, `write-tree`, ...) must read the same marks the detection
+    # read. Without this, `ls-files -v` shows an ordinary entry, while `add
+    # --update` still leaves the file out, so the id names the indexed bytes
+    # while the tests read the file.
+    result.args.add ["-c", "sparse.expectFilesOutsideOfPatterns=true"]
+  result.env.add env
+  result.args.add args
+
+proc spawnGit*(
+    call: GitInvocation, gitExe = DefaultGitExe, onStdout: OutputSink = nil
+): GitRun =
+  ## Run ``call`` by spawning ``gitExe`` (a path, or a name looked up on
+  ## ``PATH``; "" means ``DefaultGitExe``) with ``runProcess``.
+  runProcess(
+    if gitExe.len == 0: DefaultGitExe else: gitExe,
+    call.args,
+    call.cwd,
+    call.env,
+    call.input,
+    call.timeoutMs,
+    onStdout,
+  )
+
+proc defaultGitRunner*(gitExe = DefaultGitExe): GitRunner =
+  ## The runner the library uses when its caller supplies none: it spawns
+  ## ``gitExe`` (see ``spawnGit``). A caller that has resolved its own git
+  ## passes it here; one that records or forwards commands wraps this.
+  let exe = gitExe
+  result = proc(call: GitInvocation): GitRun =
+    spawnGit(call, exe)
+
 proc gitRun*(
     cwd: string,
     args: openArray[string],
@@ -766,47 +851,25 @@ proc gitRun*(
   ## status, stdout and stderr, apart. For the callers that must tell one
   ## failure from another (``push --porcelain`` reports a rejected ref on
   ## stdout with a non-zero status); every other caller uses ``git``.
-  ## ``env`` is added to the fixed environment above, and may override it.
-  ##
-  ## With ``indexFile``, git reads and writes that index instead of the
-  ## repository's, with the split index and the filesystem monitor off for
-  ## the command (both would otherwise make git write outside, or trust state
-  ## from outside, the temporary index), and with every entry's
-  ## ``skip-worktree`` mark kept as the index records it (see below).
+  ## The command is ``gitInvocation``'s for these arguments.
   ##
   ## ``gitExe`` is the git to run: a path, or a name looked up on ``PATH``.
   ## A program embedding this library that has resolved its own git (a build
   ## tool that pins one) passes it, so the library never runs a different
   ## git than its caller does. "" means ``DefaultGitExe``.
-  var environment = @PathspecEnvironment
-  var argv: seq[string]
-  if indexFile.len > 0:
-    environment.add ("GIT_INDEX_FILE", indexFile)
-    argv.add ["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false"]
-    # In a sparse checkout git CLEARS the skip-worktree mark of every entry
-    # whose file is present while it reads the index, unless
-    # `sparse.expectFilesOutsideOfPatterns` is true (git-config(1),
-    # https://git-scm.com/docs/git-config#Documentation/git-config.txt-sparseexpectFilesOutsideOfPatterns).
-    # A temporary index is only ever used to compute a content id, and a
-    # tracked file written back outside the patterns is exactly the state
-    # Content-Id §3 says has no id: `ls-files -v` must show its mark so that
-    # the recipe refuses, and every other command of the recipe (`add
-    # --update`, `write-tree`, ...) must read the same marks the detection
-    # read. Without this, `ls-files -v` shows an ordinary entry, while `add
-    # --update` still leaves the file out, so the id names the indexed bytes
-    # while the tests read the file.
-    argv.add ["-c", "sparse.expectFilesOutsideOfPatterns=true"]
-  environment.add env
-  argv.add args
-  runProcess(
-    if gitExe.len == 0: DefaultGitExe else: gitExe,
-    argv,
-    cwd,
-    environment,
-    input,
-    timeoutMs,
-    onStdout,
-  )
+  spawnGit(gitInvocation(cwd, args, indexFile, input, env, timeoutMs), gitExe, onStdout)
+
+proc stepOf(run: GitRun, args: openArray[string]): GitStep =
+  ## ``run`` as a ``GitStep``: success with its stdout, or a sentence naming
+  ## the command, its status and its stderr.
+  let shown = "`git " & args.join(" ") & "`"
+  if not run.started:
+    return GitStep(failure: "could not run " & shown & ": " & run.failure)
+  if run.exitCode != 0:
+    return GitStep(
+      failure: shown & " failed (exit " & $run.exitCode & "): " & run.stderr.strip()
+    )
+  GitStep(ok: true, stdout: run.stdout)
 
 proc git*(
     cwd: string,
@@ -819,15 +882,7 @@ proc git*(
 ): GitStep =
   ## Run ``git <args>`` in ``cwd`` (see ``gitRun``): success with its
   ## stdout, or a sentence naming the command, its status and its stderr.
-  let run = gitRun(cwd, args, indexFile, input, env, timeoutMs, gitExe = gitExe)
-  let shown = "`git " & args.join(" ") & "`"
-  if not run.started:
-    return GitStep(failure: "could not run " & shown & ": " & run.failure)
-  if run.exitCode != 0:
-    return GitStep(
-      failure: shown & " failed (exit " & $run.exitCode & "): " & run.stderr.strip()
-    )
-  GitStep(ok: true, stdout: run.stdout)
+  stepOf(gitRun(cwd, args, indexFile, input, env, timeoutMs, gitExe = gitExe), args)
 
 proc gitRun*(
     context: GitContext,
@@ -837,11 +892,20 @@ proc gitRun*(
     input = "",
     onStdout: OutputSink = nil,
 ): GitRun =
-  ## ``gitRun`` as ``context`` says.
-  gitRun(
-    cwd, args, indexFile, input, context.env, context.deadline.remainingMs, onStdout,
-    context.gitExe,
+  ## ``gitRun`` as ``context`` says. With a ``runner``, the command goes to
+  ## it, and ``onStdout`` receives the whole of its stdout once it is done.
+  let call = gitInvocation(
+    cwd, args, indexFile, input, context.env, context.deadline.remainingMs
   )
+  if context.runner == nil:
+    return spawnGit(call, context.gitExe, onStdout)
+  result = context.runner(call)
+  if onStdout != nil and result.started:
+    if not onStdout(result.stdout.toOpenArray(0, result.stdout.len - 1)):
+      result.started = false
+      result.stopped = true
+      result.failure = "its output was refused by the reader"
+    result.stdout = ""
 
 proc git*(
     context: GitContext,
@@ -851,10 +915,7 @@ proc git*(
     input = "",
 ): GitStep =
   ## ``git`` as ``context`` says.
-  git(
-    cwd, args, indexFile, input, context.env, context.deadline.remainingMs,
-    context.gitExe,
-  )
+  stepOf(gitRun(context, cwd, args, indexFile, input), args)
 
 proc singleLine*(output: string): string =
   ## The one line a plumbing command printed, without its terminator only:

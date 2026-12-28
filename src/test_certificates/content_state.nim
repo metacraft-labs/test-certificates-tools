@@ -64,6 +64,56 @@ type
     refusals*: seq[Refusal]
     problem*: string
 
+  ContentIdFiles* = object
+    ## The file access the recipe performs itself, outside git: the
+    ## temporary directory holding its index copies, the copy of the user's
+    ## index, the date it gives that copy, and the existence probes
+    ## ``headContentIds`` makes. Each field left nil is done with ``std/os``
+    ## (``defaultContentIdFiles``). A field may raise ``CatchableError`` to
+    ## report a failure; the computation then fails with its message, and
+    ## nothing is raised to the caller.
+    ##
+    ## The paths are those the git runner's commands see: the temporary
+    ## directory must be one the runner's git can read and write.
+    createTempDir*: proc(prefix, suffix: string): string {.closure.}
+      ## Create a new, empty directory and answer its path.
+    removeDir*: proc(path: string) {.closure.}
+      ## Remove that directory and everything in it, once the computation
+      ## is done with it.
+    fileExists*: proc(path: string): bool {.closure.}
+      ## Whether ``path`` is an existing file (following symbolic links).
+    dirExists*: proc(path: string): bool {.closure.}
+      ## Whether ``path`` is an existing directory (following symbolic links).
+    symlinkExists*: proc(path: string): bool {.closure.}
+      ## Whether ``path`` is a symbolic link, dangling or not.
+    copyFile*: proc(source, dest: string) {.closure.}
+      ## Copy the file ``source`` to the new file ``dest``, byte for byte.
+    setModificationTime*: proc(path: string, unixSeconds: int64) {.closure.}
+      ## Set the file's modification time to ``unixSeconds`` after the epoch.
+
+  ContentIdHost* = object
+    ## What a content-id computation needs from the program it runs in: the
+    ## seam through which callers that run git through their own process
+    ## host, read files through their own file access, or word refusals
+    ## their own way supply each of them. The default value,
+    ## ``ContentIdHost()``, spawns the first ``git`` on ``PATH``, uses
+    ## ``std/os`` and words refusals as the library does.
+    ##
+    ## The host decides HOW a command runs, never WHAT runs: the library
+    ## still builds every command of the recipe, its ``-c`` settings,
+    ## environment and options included (``GitInvocation``), so no host can
+    ## weaken it. Every git command of a computation goes through
+    ## ``runGit``, and every file operation of its own through ``files``.
+    runGit*: GitRunner
+      ## Runs each git command; nil means ``defaultGitRunner()``. A caller
+      ## with a git of its own passes ``defaultGitRunner(itsGit)``.
+    files*: ContentIdFiles ## The recipe's own file access.
+    refusalTexts*: array[NoContentIdCondition, string]
+      ## Replaces the library's sentence for a refusal condition (its
+      ## ``$condition``: what the state has, and for skip-worktree entries
+      ## the remedy) in the messages ``refusalMessage`` and ``find`` write;
+      ## "" keeps the library's.
+
 const StatDistrustTime* = 1'i64
   ## Seconds since the epoch given to the temporary index before ``git add
   ## --update`` (Content-Id §4.1). ``0`` would mean "unknown" to git, which
@@ -81,13 +131,65 @@ proc worktreeState*(): ContentState =
 proc failed(problem: string): ComputedContentId =
   ComputedContentId(outcome: coFailed, problem: problem)
 
-proc repositoryTreeAlgorithm*(
-    repository: string, gitExe = DefaultGitExe
+proc defaultContentIdFiles*(): ContentIdFiles =
+  ## The file access ``ContentIdHost()`` uses: ``std/os`` and
+  ## ``std/tempfiles``, on this process's filesystem.
+  ContentIdFiles(
+    createTempDir: proc(prefix, suffix: string): string =
+      createTempDir(prefix, suffix),
+    removeDir: proc(path: string) =
+      removeDir(path),
+    fileExists: proc(path: string): bool =
+      fileExists(path),
+    dirExists: proc(path: string): bool =
+      dirExists(path),
+    symlinkExists: proc(path: string): bool =
+      symlinkExists(path),
+    copyFile: proc(source, dest: string) =
+      copyFile(source, dest),
+    setModificationTime: proc(path: string, unixSeconds: int64) =
+      setLastModificationTime(path, fromUnix(unixSeconds)),
+  )
+
+proc withDefaults(files: ContentIdFiles): ContentIdFiles =
+  ## ``files``, with ``defaultContentIdFiles``'s procedure for each nil one.
+  result = files
+  let std = defaultContentIdFiles()
+  if result.createTempDir == nil:
+    result.createTempDir = std.createTempDir
+  if result.removeDir == nil:
+    result.removeDir = std.removeDir
+  if result.fileExists == nil:
+    result.fileExists = std.fileExists
+  if result.dirExists == nil:
+    result.dirExists = std.dirExists
+  if result.symlinkExists == nil:
+    result.symlinkExists = std.symlinkExists
+  if result.copyFile == nil:
+    result.copyFile = std.copyFile
+  if result.setModificationTime == nil:
+    result.setModificationTime = std.setModificationTime
+
+proc gitContext*(host: ContentIdHost): GitContext =
+  ## The ``GitContext`` that runs commands through ``host``, for the lower
+  ## level calls that take one (``readObjects``, ``scopedTreeOf``).
+  GitContext(runner: host.runGit)
+
+proc refusalText*(host: ContentIdHost, condition: NoContentIdCondition): string =
+  ## The sentence for ``condition``: the host's, or else ``$condition``.
+  if host.refusalTexts[condition].len > 0:
+    host.refusalTexts[condition]
+  else:
+    $condition
+
+proc refusalMessage*(host: ContentIdHost, refusal: Refusal): string =
+  ## ``refusal`` as one message: its condition's sentence and its paths.
+  refusalText(host, refusal.condition) & ": " & refusal.paths.join(", ")
+
+proc treeAlgorithmOf(
+    context: GitContext, repository: string
 ): tuple[ok: bool, algorithm: ContentAlgorithm, problem: string] =
-  ## The ``git-tree-*`` algorithm matching the repository's object format,
-  ## the one a producer SHOULD use (Content-Id §4).
-  ## ``gitExe`` as for ``git.gitRun``.
-  let format = git(repository, ["rev-parse", "--show-object-format"], gitExe = gitExe)
+  let format = git(context, repository, ["rev-parse", "--show-object-format"])
   if not format.ok:
     return (false, caGitTreeSha1, format.failure)
   case singleLine(format.stdout)
@@ -103,11 +205,20 @@ proc repositoryTreeAlgorithm*(
         "`, which no content id algorithm is defined over",
     )
 
+proc repositoryTreeAlgorithm*(
+    repository: string, host = ContentIdHost()
+): tuple[ok: bool, algorithm: ContentAlgorithm, problem: string] =
+  ## The ``git-tree-*`` algorithm matching the repository's object format,
+  ## the one a producer SHOULD use (Content-Id §4), with every command run
+  ## through ``host``. A caller with a git of its own passes
+  ## ``ContentIdHost(runGit: defaultGitRunner(itsGit))``.
+  treeAlgorithmOf(gitContext(host), repository)
+
 proc isObjectId(s: string, format: ContentAlgorithm): bool =
   parseContentId(formatContentId(format, s)).form == cifWellFormed
 
 proc detectWorktreeConditions(
-    toplevel, indexFile: string, scope: openArray[string]
+    context: GitContext, toplevel, indexFile: string, scope: openArray[string]
 ): tuple[ok: bool, refusals: seq[Refusal], problem: string] =
   ## Every Content-Id §3 condition among the in-scope entries of
   ## ``indexFile`` (a copy of the user's index) and the working tree.
@@ -126,6 +237,7 @@ proc detectWorktreeConditions(
   # files and a refusal names a file by its full path, never the directory
   # (Content-Id §3).
   let listing = git(
+    context,
     toplevel,
     @["--literal-pathspecs", "ls-files", "-z", "-s", "-v", "--"] & @scope,
     indexFile,
@@ -177,6 +289,7 @@ proc detectWorktreeConditions(
   var modified: seq[string]
   if gitlinks.len > 0:
     let status = git(
+      context,
       toplevel,
       @[
         "--literal-pathspecs", "status", "--porcelain=v2", "-z", "--untracked-files=no",
@@ -204,11 +317,12 @@ proc detectWorktreeConditions(
   (true, refusals, "")
 
 proc detectUnmerged(
-    toplevel, indexFile: string, scope: openArray[string]
+    context: GitContext, toplevel, indexFile: string, scope: openArray[string]
 ): tuple[ok: bool, refusals: seq[Refusal], problem: string] =
   ## The one §3 condition of an index being committed: an unmerged entry has
   ## no single content (and ``git write-tree`` refuses it).
   let listing = git(
+    context,
     toplevel,
     @["--literal-pathspecs", "ls-files", "-z", "--unmerged", "--"] & @scope,
     indexFile,
@@ -278,21 +392,23 @@ proc readObjects*(
     result.ok = true
 
 proc blobDigests(
-    toplevel: string, objectIds: seq[string]
+    context: GitContext, toplevel: string, objectIds: seq[string]
 ): tuple[ok: bool, digests: seq[string], problem: string] =
   ## The SHA-256 of each blob's content, in order.
-  let read = readObjects(toplevel, objectIds, "blob")
+  let read = readObjects(toplevel, objectIds, "blob", context)
   if not read.ok:
     return (false, @[], read.problem)
   for content in read.contents:
     result.digests.add sha256Hex(content)
   result.ok = true
 
-proc manifestOfTree(toplevel, tree: string): tuple[ok: bool, digest, problem: string] =
+proc manifestOfTree(
+    context: GitContext, toplevel, tree: string
+): tuple[ok: bool, digest, problem: string] =
   ## ``manifest-v1-sha256`` of a tree holding exactly the in-scope entries at
   ## their full paths. Its blobs are the content "as the VCS would record
   ## it" (Content-Id §2).
-  let listing = git(toplevel, ["ls-tree", "-r", "-z", "--full-tree", tree])
+  let listing = git(context, toplevel, ["ls-tree", "-r", "-z", "--full-tree", tree])
   if not listing.ok:
     return (false, "", listing.failure)
   var entries: seq[ManifestEntry]
@@ -322,7 +438,7 @@ proc manifestOfTree(toplevel, tree: string): tuple[ok: bool, digest, problem: st
         "`git ls-tree -r` listed a " & fields[1] &
           " entry, which a manifest has no record for",
       )
-  let read = blobDigests(toplevel, blobs)
+  let read = blobDigests(context, toplevel, blobs)
   if not read.ok:
     return (false, "", read.problem)
   for i, at in blobAt:
@@ -376,7 +492,10 @@ proc computeImpl(
     requested: ContentAlgorithm,
     repositoryAlgorithm: bool,
     scope: openArray[string],
+    host: ContentIdHost,
 ): ComputedContentId =
+  let context = gitContext(host)
+  let files = host.files.withDefaults()
   for path in scope:
     let problem = scopePathProblem(path)
     if problem.len > 0:
@@ -386,23 +505,23 @@ proc computeImpl(
     # A leading `-` would be read as an option.
     return failed("`" & state.revision & "` is not a revision")
 
-  let top = git(repository, ["rev-parse", "--show-toplevel"])
+  let top = git(context, repository, ["rev-parse", "--show-toplevel"])
   var topPath = singleLine(top.stdout)
   if not top.ok:
     # A committed state needs only objects, so a bare repository can compute
     # it too. Index and worktree states still require a working tree.
-    let bare = git(repository, ["rev-parse", "--is-bare-repository"])
+    let bare = git(context, repository, ["rev-parse", "--is-bare-repository"])
     if state.kind != skCommit or not bare.ok or singleLine(bare.stdout) != "true":
       return
         failed("`" & repository & "` is not inside a git working tree: " & top.failure)
-    let directory = git(repository, ["rev-parse", "--absolute-git-dir"])
+    let directory = git(context, repository, ["rev-parse", "--absolute-git-dir"])
     if not directory.ok:
       return failed(directory.failure)
     topPath = singleLine(directory.stdout)
   # Every later command runs at the top level, so repo-relative scope paths
   # mean the same thing whatever directory the caller is in.
   let toplevel = topPath
-  let format = repositoryTreeAlgorithm(toplevel)
+  let format = treeAlgorithmOf(context, toplevel)
   if not format.ok:
     return failed(format.problem)
   let treeAlgorithm = format.algorithm
@@ -420,8 +539,8 @@ proc computeImpl(
 
   var scratch: string
   try:
-    scratch = createTempDir("test-certificates-", "-index")
-  except OSError as err:
+    scratch = files.createTempDir("test-certificates-", "-index")
+  except CatchableError as err:
     return failed(
       "could not create a temporary directory for the computation's index: " & err.msg
     )
@@ -429,8 +548,11 @@ proc computeImpl(
     var tree: string
     case state.kind
     of skCommit:
-      let resolved =
-        git(toplevel, ["rev-parse", "--verify", "--quiet", state.revision & "^{tree}"])
+      let resolved = git(
+        context,
+        toplevel,
+        ["rev-parse", "--verify", "--quiet", state.revision & "^{tree}"],
+      )
       if not resolved.ok:
         return failed(
           "`" & state.revision & "` does not name a commit or tree in this repository"
@@ -440,28 +562,36 @@ proc computeImpl(
       # `--git-path index` honours GIT_INDEX_FILE, so "what is tracked" is
       # the index git itself would use here: the one being committed, when
       # this runs inside a commit's hook (Content-Id §5).
-      let indexPath =
-        git(toplevel, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
+      let indexPath = git(
+        context,
+        toplevel,
+        ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+      )
       if not indexPath.ok:
         return failed(indexPath.failure)
       let source = singleLine(indexPath.stdout)
       let temporaryIndex = scratch / "index"
-      if fileExists(source):
+      var present: bool
+      try:
+        present = files.fileExists(source)
+      except CatchableError as err:
+        return failed("could not look for the index `" & source & "`: " & err.msg)
+      if present:
         try:
-          copyFile(source, temporaryIndex)
-        except OSError as err:
+          files.copyFile(source, temporaryIndex)
+        except CatchableError as err:
           return failed("could not copy the index to a temporary file: " & err.msg)
       else:
         # No index yet: nothing is tracked, and the content is the empty
         # tree in the repository's own object format.
-        let empty = git(toplevel, ["read-tree", "--empty"], temporaryIndex)
+        let empty = git(context, toplevel, ["read-tree", "--empty"], temporaryIndex)
         if not empty.ok:
           return failed(empty.failure)
       let detected =
         if state.kind == skWorktree:
-          detectWorktreeConditions(toplevel, temporaryIndex, scope)
+          detectWorktreeConditions(context, toplevel, temporaryIndex, scope)
         else:
-          detectUnmerged(toplevel, temporaryIndex, scope)
+          detectUnmerged(context, toplevel, temporaryIndex, scope)
       if not detected.ok:
         return failed(detected.problem)
       if detected.refusals.len > 0:
@@ -474,13 +604,13 @@ proc computeImpl(
         )
       if state.kind == skWorktree:
         try:
-          setLastModificationTime(temporaryIndex, fromUnix(StatDistrustTime))
-        except OSError as err:
+          files.setModificationTime(temporaryIndex, StatDistrustTime)
+        except CatchableError as err:
           return failed("could not date the temporary index: " & err.msg)
         # No pathspec: since git 2.0 `add --update` without one covers the
         # whole tree (what `-- :/` spells in §4.1), and it stays so under an
         # inherited GIT_LITERAL_PATHSPECS that would make `:/` a file name.
-        let update = git(toplevel, ["add", "--update"], temporaryIndex)
+        let update = git(context, toplevel, ["add", "--update"], temporaryIndex)
         if not update.ok:
           return failed(update.failure)
       # `write-tree` stores its cache-tree back into the index it read,
@@ -491,7 +621,8 @@ proc computeImpl(
       # read from a commit, skip-worktree entries outside the scope); without
       # it `write-tree` asks the promisor remote for each of them.
       # https://git-scm.com/docs/git-write-tree
-      let written = git(toplevel, ["write-tree", "--missing-ok"], temporaryIndex)
+      let written =
+        git(context, toplevel, ["write-tree", "--missing-ok"], temporaryIndex)
       if not written.ok:
         return failed(written.failure)
       tree = singleLine(written.stdout)
@@ -501,7 +632,8 @@ proc computeImpl(
       )
 
     if scope.len > 0:
-      let scoped = scopedTreeOf(toplevel, tree, scope, scratch / "scoped-index")
+      let scoped =
+        scopedTreeOf(toplevel, tree, scope, scratch / "scoped-index", context)
       if not scoped.ok:
         return failed(scoped.problem)
       tree = scoped.tree
@@ -512,7 +644,7 @@ proc computeImpl(
         )
 
     if algorithm == caManifestV1Sha256:
-      let manifest = manifestOfTree(toplevel, tree)
+      let manifest = manifestOfTree(context, toplevel, tree)
       if not manifest.ok:
         return failed(manifest.problem)
       return ComputedContentId(
@@ -529,8 +661,8 @@ proc computeImpl(
     )
   finally:
     try:
-      removeDir(scratch)
-    except OSError:
+      files.removeDir(scratch)
+    except CatchableError:
       discard # A leftover temporary directory is not this call's failure.
 
 proc computeContentId*(
@@ -538,23 +670,30 @@ proc computeContentId*(
     state: ContentState,
     algorithm: ContentAlgorithm,
     scope: openArray[string] = [],
+    host = ContentIdHost(),
 ): ComputedContentId =
   ## The content id of ``state`` in the git repository containing
   ## ``repository``, in ``algorithm``, over ``scope`` (empty: the whole
-  ## repository). Content-Id §4 and §5.
-  computeImpl(repository, state, algorithm, false, scope)
+  ## repository). Content-Id §4 and §5. Every git command and file
+  ## operation of the computation goes through ``host``.
+  computeImpl(repository, state, algorithm, false, scope, host)
 
 proc computeContentId*(
-    repository: string, state: ContentState, scope: openArray[string] = []
+    repository: string,
+    state: ContentState,
+    scope: openArray[string] = [],
+    host = ContentIdHost(),
 ): ComputedContentId =
   ## As above, in the ``git-tree-*`` algorithm matching the repository's
   ## object format: the one a producer SHOULD use (Content-Id §4).
-  computeImpl(repository, state, caGitTreeSha1, true, scope)
+  computeImpl(repository, state, caGitTreeSha1, true, scope, host)
 
-proc headTree*(repository: string): tuple[ok: bool, id: string] =
+proc headTree*(
+    repository: string, host = ContentIdHost()
+): tuple[ok: bool, id: string] =
   ## The content id of ``HEAD^{tree}`` (unscoped, the repository's own
   ## ``git-tree-*`` algorithm), which a prune never removes (Transport §2.5).
-  let computed = computeContentId(repository, commitState("HEAD"))
+  let computed = computeContentId(repository, commitState("HEAD"), host = host)
   if computed.outcome == coComputed:
     (true, computed.id)
   else:
@@ -571,16 +710,19 @@ type HeadContentIds* = object
   problem*: string
 
 proc addTreeContentIds*(
-    protection: var HeadContentIds, repository: string, scopes: openArray[seq[string]]
+    protection: var HeadContentIds,
+    repository: string,
+    scopes: openArray[seq[string]],
+    host = ContentIdHost(),
 ): bool =
   ## Adds to ``protection.ids`` the content ids of ``protection.tree`` in
   ## each of ``scopes`` (``@[]`` for unscoped), in both computable
   ## algorithms, each id once. On failure sets ``problem`` and returns
   ## false; the ids added so far must then not be used.
   for scope in scopes:
-    let native = computeContentId(repository, commitState(protection.tree), scope)
+    let native = computeContentId(repository, commitState(protection.tree), scope, host)
     let manifest = computeContentId(
-      repository, commitState(protection.tree), caManifestV1Sha256, scope
+      repository, commitState(protection.tree), caManifestV1Sha256, scope, host
     )
     for computed in [native, manifest]:
       if computed.outcome != coComputed:
@@ -591,10 +733,13 @@ proc addTreeContentIds*(
   true
 
 proc headContentIds*(
-    repository: string, scopes: seq[seq[string]] = @[]
+    repository: string, scopes: seq[seq[string]] = @[], host = ContentIdHost()
 ): HeadContentIds =
   ## Both computable algorithms for one frozen HEAD tree, unscoped and in
   ## every explicitly declared scope. Never infers scopes from store files.
+  ## Every git command and existence probe goes through ``host``.
+  let context = gitContext(host)
+  let files = host.files.withDefaults()
   for scope in scopes:
     if scope.len == 0:
       return HeadContentIds(problem: "an explicit scope needs at least one path")
@@ -606,8 +751,9 @@ proc headContentIds*(
   # Accept only its specific, locale-stable discovery diagnostic as absence;
   # missing executables, bad cwd, ownership refusals and damaged metadata
   # cannot authorize an unprotected prune.
-  let directory =
-    gitRun(repository, ["rev-parse", "--git-dir"], env = [("LC_ALL", "C")])
+  var discovery = context
+  discovery.env.add ("LC_ALL", "C")
+  let directory = gitRun(discovery, repository, ["rev-parse", "--git-dir"])
   if not directory.started:
     return HeadContentIds(problem: "cannot discover repository: " & directory.failure)
   if directory.exitCode != 0:
@@ -629,8 +775,17 @@ proc headContentIds*(
     var ancestor = absolutePath(repository)
     while true:
       let marker = ancestor / ".git"
-      if fileExists(marker) or dirExists(marker) or symlinkExists(marker) or
-          (dirExists(ancestor / "objects") and dirExists(ancestor / "refs")):
+      var metadata: bool
+      try:
+        metadata =
+          files.fileExists(marker) or files.dirExists(marker) or
+          files.symlinkExists(marker) or
+          (files.dirExists(ancestor / "objects") and files.dirExists(ancestor / "refs"))
+      except CatchableError as err:
+        return HeadContentIds(
+          problem: "cannot look for repository metadata in " & ancestor & ": " & err.msg
+        )
+      if metadata:
         return HeadContentIds(
           problem: "cannot discover repository with existing metadata: " & ancestor
         )
@@ -642,14 +797,17 @@ proc headContentIds*(
       return
         HeadContentIds(problem: "cannot protect explicit scopes outside a repository")
     return HeadContentIds(ok: true)
-  let resolved = git(repository, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
+  let resolved =
+    git(context, repository, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
   if not resolved.ok:
     # Only a genuinely unborn symbolic HEAD permits an empty protection set.
     # A damaged or unreadable existing HEAD must not authorize deletion.
-    let symbolic = git(repository, ["symbolic-ref", "-q", "HEAD"])
+    let symbolic = git(context, repository, ["symbolic-ref", "-q", "HEAD"])
     if symbolic.ok:
       let present = gitRun(
-        repository, ["show-ref", "--verify", "--quiet", singleLine(symbolic.stdout)]
+        context,
+        repository,
+        ["show-ref", "--verify", "--quiet", singleLine(symbolic.stdout)],
       )
       if present.started and present.exitCode == 1 and scopes.len == 0:
         return HeadContentIds(ok: true)
@@ -657,6 +815,6 @@ proc headContentIds*(
   result.tree = singleLine(resolved.stdout)
   var allScopes: seq[seq[string]] = @[@[]]
   allScopes.add scopes
-  if not addTreeContentIds(result, repository, allScopes):
+  if not addTreeContentIds(result, repository, allScopes, host):
     return HeadContentIds(problem: result.problem)
   result.ok = true

@@ -216,7 +216,8 @@ proc openNotesRepo*(dir: string, notesRef = "", gitExe = DefaultGitExe): NotesRe
   if not gitDir.ok:
     result.problem = "`" & dir & "` is not inside a git repository: " & gitDir.failure
     return
-  let format = repositoryTreeAlgorithm(dir, result.gitExe)
+  let format =
+    repositoryTreeAlgorithm(dir, ContentIdHost(runGit: defaultGitRunner(result.gitExe)))
   if not format.ok:
     result.problem = format.problem
     return
