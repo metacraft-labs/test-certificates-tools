@@ -9,12 +9,88 @@
 ##   Both parties are the real code operating on the real filesystem; the
 ##   seams only decide when each runs, which a test of a race needs and
 ##   cannot get reliably from scheduling.
+## * a_removal_in_progress_cannot_reach_the_writers_retry — the same two
+##   parties in lockstep, the pruner on a thread: the prune chooses the
+##   directory, the writer's first attempt writes into it, the prune detaches
+##   it, and the writer's retry writes its temporary file while that removal
+##   is still in progress. Only then does the removal finish. A pruner that
+##   detached the directory but deleted by its old path would delete the
+##   retry's directory.
+## * a_prune_racing_publishes_loses_no_record — the race itself, sampled: a
+##   ``keep 0`` pruner runs flat out in a child process while this process
+##   publishes into a directory it makes old before every write, for about
+##   three seconds. Every publish succeeds, retrying at most once, and
+##   neither this process, reading the record after each publish, nor the
+##   pruner, reading it between prunes, sees anything but the whole record.
+##   A record may be gone when the call returns: a prune that chose its
+##   directory while it was old can detach it after the write (Transport
+##   §2.5, "any file in the store may disappear at any time"), so that is
+##   counted and printed, not failed.
 ##
 ## No mocks.
 
-import std/[algorithm, osproc, sequtils, strtabs, unittest]
+import std/[algorithm, osproc, sequtils, streams, strtabs, unittest]
 import ./helpers
 import test_certificates
+
+const
+  RaceRootVariable = "T_PRUNE_RACE_ROOT"
+    ## Set in the child this suite starts as the racing pruner.
+  RaceStopVariable = "T_PRUNE_RACE_STOP" ## The file whose creation stops it.
+  RaceRecordVariable = "T_PRUNE_RACE_RECORD" ## The record it reads.
+  RaceExpectedVariable = "T_PRUNE_RACE_EXPECTED" ## A copy of the record's bytes.
+
+if existsEnv(RaceRootVariable):
+  # The racing pruner: prune with keep 0 until told to stop, reading the
+  # record between prunes. A read can fail (the record is between a prune
+  # and the next write); a read that succeeds must return the whole record.
+  let root = getEnv(RaceRootVariable)
+  let stop = getEnv(RaceStopVariable)
+  let record = getEnv(RaceRecordVariable)
+  let expected = readFile(getEnv(RaceExpectedVariable))
+  var rounds, removed, errors, partial = 0
+  while not fileExists(stop):
+    let pruned = pruneRoot(root, keep = 0)
+    inc rounds
+    removed += pruned.removed.len
+    errors += pruned.errors.len
+    try:
+      if readFile(record) != expected:
+        inc partial
+    except IOError, OSError:
+      discard
+  echo "rounds=", rounds, " removed=", removed, " errors=", errors, " partial=", partial
+  quit(if partial == 0: 0 else: 1)
+
+# The lockstep case's two parties talk over these, each wait bounded so a
+# broken interleaving fails the case instead of hanging the suite.
+var toPruner, toWriter, lockstepLog: Channel[string]
+
+proc awaitMessage(channel: var Channel[string]): string =
+  let deadline = getTime() + initDuration(seconds = 20)
+  while getTime() < deadline:
+    let (ok, message) = channel.tryRecv()
+    if ok:
+      return message
+    sleep(1)
+  "timed out"
+
+proc lockstepPruner(root: string) {.thread.} =
+  {.cast(gcsafe).}:
+    let pruned = pruneRoot(
+      root,
+      keep = 0,
+      onStep = proc(stage: PruneStage, relative: string) =
+        {.cast(gcsafe).}:
+          lockstepLog.send $stage & " " & relative
+          toWriter.send $stage
+          discard toPruner.awaitMessage(),
+    )
+    lockstepLog.send "prune finished: removed " & $pruned.removed.len & ", errors " &
+      $pruned.errors.len &
+      (if pruned.errors.len > 0: ": " & pruned.errors.join("; ")
+      else: "")
+    toWriter.send "finished"
 
 proc contentDirs(root: string): seq[string] =
   ## ``v1/<algorithm>/<digest>`` of every content directory, sorted.
@@ -559,3 +635,142 @@ suite "prune":
     check run.output.strip() == "v1/git-tree-sha256/" & digest
     check contentDirs(root).len == 0
     check dotNames(root).len == 0
+
+  test "a_removal_in_progress_cannot_reach_the_writers_retry":
+    let dir = scratchDir()
+    defer:
+      cleanup(dir)
+    let store = dir / "store"
+    let text = certificateText(idOf(9), signed = true)
+    let relativeDir = relativeDirOf(text)
+    # Published, then made old: nothing protects it from the prune.
+    let first = putOwnSignedCertificate(store, text)
+    require first.ok
+    ageTree(store / toNative(relativeDir), 86400)
+    toPruner.open()
+    toWriter.open()
+    lockstepLog.open()
+    defer:
+      toPruner.close()
+      toWriter.close()
+      lockstepLog.close()
+    var pruner: Thread[string]
+    # The standard library's thread wrapper has a bare ``except``; its
+    # deprecation warning is the library's, not this file's.
+    {.push warning[BareExcept]: off.}
+    createThread(pruner, lockstepPruner, store)
+    {.pop.}
+    # The prune has chosen the directory, and waits.
+    check toWriter.awaitMessage() == $psChosen
+    # The signing writer replaces the stored copy, so every attempt writes a
+    # temporary file and renames it.
+    let hook: PutStepHook = proc(attempt: int) =
+      lockstepLog.send "writer attempt " & $attempt & " before rename"
+      toPruner.send "go"
+      discard toWriter.awaitMessage()
+    let written = putOwnSignedCertificate(store, text, beforeRename = hook)
+    toPruner.send "go" # if the writer stopped early, let the prune finish
+    joinThread(pruner)
+    var log: seq[string]
+    while true:
+      let (ok, entry) = lockstepLog.tryRecv()
+      if not ok:
+        break
+      log.add entry
+    checkpoint log.join("\n") & "\nproblem: " & written.problem
+    check log ==
+      @[
+        $psChosen & " " & relativeDir,
+        "writer attempt 0 before rename",
+        $psDetached & " " & relativeDir,
+        "writer attempt 1 before rename",
+        "prune finished: removed 1, errors 0",
+      ]
+    check written.ok
+    check written.retried
+    check readFile(written.path) == text
+    # The record and the lock, and nothing else: no temporary file, nothing
+    # left aside.
+    var files: seq[string]
+    for path in walkDirRec(store, relative = true):
+      files.add path.replace('\\', '/')
+    files.sort()
+    check files == @[".write-lock", written.relative]
+    check dotNames(store).len == 0
+
+  test "a_prune_racing_publishes_loses_no_record":
+    let dir = scratchDir()
+    defer:
+      cleanup(dir)
+    let store = dir / "store"
+    let text = certificateText(idOf(10), signed = true)
+    let record = store / toNative(relativeOf(text))
+    let contentDir = record.parentDir
+    let expected = dir / "expected.toml"
+    writeFile(expected, text)
+    let stop = dir / "stop"
+    var env = newStringTable(modeCaseSensitive)
+    for key, value in envPairs():
+      env[key] = value
+    env[RaceRootVariable] = store
+    env[RaceStopVariable] = stop
+    env[RaceRecordVariable] = record
+    env[RaceExpectedVariable] = expected
+    let pruner =
+      startProcess(getAppFilename(), args = [], env = env, options = {poStdErrToStdOut})
+    defer:
+      pruner.close()
+    var writes, failures, partial, vanished, retries = 0
+    let deadline = getTime() + initDuration(seconds = 3)
+    while getTime() < deadline:
+      # Old, so the pruner may take it while this write is under way.
+      if dirExists(contentDir):
+        try:
+          setLastModificationTime(contentDir, getTime() - initDuration(days = 1))
+        except OSError:
+          discard
+      # Alternately as the signing writer, which renames a new file into
+      # place every time, and as a relay, which keeps the stored signed copy.
+      let r =
+        if writes mod 2 == 0:
+          putOwnSignedCertificate(store, text)
+        else:
+          putCertificate(store, text)
+      inc writes
+      if r.retried:
+        inc retries
+      if not r.ok:
+        inc failures
+        checkpoint "write " & $writes & " failed: " & r.problem
+        continue
+      # The record may already be gone: a prune that chose the directory
+      # while it was old, before this write, can still detach it after the
+      # write returned (Transport §2.5: any file may disappear at any time).
+      # What is there is the whole record.
+      try:
+        if readFile(record) != text:
+          inc partial
+      except IOError:
+        inc vanished
+    writeFile(stop, "")
+    let output = pruner.outputStream.readAll()
+    let pruned = pruner.waitForExit()
+    checkpoint output
+    echo "    prune race: ",
+      output.strip(),
+      "; writes=",
+      writes,
+      " retried=",
+      retries,
+      " gone after the write=",
+      vanished
+    check failures == 0
+    check partial == 0
+    check pruned == 0
+    # A pruner that never took the directory raced nothing, and the case
+    # would pass without testing anything.
+    var removedByPruner = 0
+    for field in output.strip().splitWhitespace():
+      if field.startsWith("removed="):
+        removedByPruner = parseInt(field["removed=".len .. ^1])
+    check removedByPruner > 0

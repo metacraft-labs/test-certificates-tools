@@ -7,6 +7,10 @@
 ##   and the directories of ``HEAD``'s content ids stay, even with
 ##   ``keep = 0`` and a clock an hour ahead, so no being-written guard is
 ##   what keeps them.
+## * the_callers_keep_keeps_the_newest_besides_the_protected_ones — with
+##   ``keep = 3``: the directory just written and the two newest unrelated
+##   ones stay, older unrelated ones go, and ``HEAD``'s directories, the
+##   oldest in the store, stay outside the count.
 ## * each_call_writes_as_its_own_writer — over a stored signed copy the relay
 ##   keeps it and the signing writer replaces it; the signing writer refuses
 ##   an unsigned certificate.
@@ -95,6 +99,53 @@ suite "deliver":
       check not dirExists(unrelated)
       for h in headDirs:
         check dirExists(h)
+
+  test "the_callers_keep_keeps_the_newest_besides_the_protected_ones":
+    for call in Call:
+      let repo = committedRepo()
+      defer:
+        cleanup(repo)
+      let dir = scratchDir()
+      defer:
+        cleanup(dir)
+      let root = dir / "store"
+      let protection = pruneProtection(repo)
+      require protection.ok
+      # HEAD's directories are the oldest in the store, so only protection
+      # keeps them.
+      var headDirs: seq[string]
+      for id in protection.ids:
+        let d = oldContentDir(root, id)
+        ageTree(d, 30 * 86400)
+        headDirs.add d
+      # Unrelated directories one to five days old, newest first.
+      var unrelated: seq[string]
+      for i in 1 .. 5:
+        let d = oldContentDir(root, "git-tree-sha1:" & align($i, 40, '3'))
+        ageTree(d, i * 86400)
+        unrelated.add d
+      let keep = 3
+      let text = certificateText(ContentX, signed = true)
+      let d = deliverBy(
+        call,
+        StoreRoots(user: root),
+        text,
+        repo,
+        keep = keep,
+        now = getTime() + initDuration(hours = 1),
+      )
+      checkpoint $call & ": " & $d
+      check d.delivered
+      check d.pruned.ok
+      check d.pruned.errors.len == 0
+      check readFile(d.put.path) == text
+      # The written directory is the newest and takes one of the three; the
+      # two newest unrelated ones take the rest.
+      for i, u in unrelated:
+        check dirExists(u) == (i < keep - 1)
+      for h in headDirs:
+        check dirExists(h)
+      check d.pruned.removed.len == unrelated.len - (keep - 1)
 
   test "each_call_writes_as_its_own_writer":
     let dir = scratchDir()

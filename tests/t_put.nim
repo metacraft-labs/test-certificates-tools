@@ -21,6 +21,11 @@
 ##   mode its owner gave it. The umask is set in a child because it is
 ##   process-wide, and this suite runs publishers concurrently with itself.
 ##
+## * a foreign user root is refused without privilege: ``/tmp``, owned by
+##   root, sticky and world-writable, gets no lock, no layout and no record.
+## * an existing user root its owner made ``0500`` is never written, and
+##   keeps its mode.
+##
 ## No mocks.
 
 import std/[osproc, sequtils, sets, strtabs, tables, unittest]
@@ -298,11 +303,25 @@ suite "put":
     let text = certificateText(ContentX, signed = true)
     let path = dir / toNative(relativeOf(text))
     createDir(path.parentDir)
+    # The unsigned form of ``text`` keeps its ``key_id``, so it shares the
+    # name. A relay delivering it cannot establish the stored copy either: it
+    # must report the file, not keep it as if it were a copy of the record.
+    let unsigned = text.split("\n[certificate.signature]")[0] & "\n"
+    check relativeOf(unsigned) == relativeOf(text)
     for old in ["malformed", certificateText(ContentX, targets = @["other"])]:
-      writeFile(path, old)
-      let put = putCertificate(dir, text)
-      check not put.ok
-      check put.problem.len > 0
+      for incoming in [text, unsigned]:
+        writeFile(path, old)
+        let put = putCertificate(dir, incoming)
+        checkpoint put.problem
+        check not put.ok
+        check put.problem.len > 0
+        check readFile(path) == old
+      # The signing writer refuses the unsigned input before it looks at
+      # the stored file (Tooling §5), and leaves the file as it is.
+      let signer = putOwnSignedCertificate(dir, unsigned)
+      checkpoint signer.problem
+      check not signer.ok
+      check signer.problem.len > 0
       check readFile(path) == old
     when not defined(windows):
       # Permission denial must remain an error even for an unsigned relay;
@@ -311,7 +330,6 @@ suite "put":
       writeFile(path, text)
       setFilePermissions(path, {})
       try:
-        let unsigned = text.split("\n[certificate.signature]")[0] & "\n"
         for incoming in [text, unsigned]:
           let put = putCertificate(dir, incoming)
           check not put.ok
@@ -321,6 +339,83 @@ suite "put":
         setFilePermissions(path, {fpUserRead, fpUserWrite})
       check readFile(path) == text
       check modeOf(path) == 0o600
+
+  test "a foreign user root is refused without privilege, before the writer lock":
+    # Transport §2.3: an existing user root must be owned by the writer's
+    # effective account, checked before any mutation, the writer lock
+    # included, and refused even when the writer can write it. ``/tmp`` is
+    # such a root for any account but root's: owned by root, sticky and
+    # world-writable. No privilege is needed, unlike t_permissions' fixture,
+    # which gives a directory to another account.
+    #
+    # The record's content id is new on every run, so its path proves the
+    # refusal even when an earlier faulty build has left ``/tmp/v1`` or
+    # ``/tmp/.write-lock`` behind; their existence is compared, not assumed.
+    when defined(windows):
+      echo "    SKIP: Windows has no root-owned world-writable directory to use as the root"
+      skip()
+    else:
+      let root = "/tmp"
+      var st: Stat
+      let usable =
+        geteuid() != 0 and stat(root.cstring, st) == 0 and st.st_uid != geteuid() and
+        (int(st.st_mode) and 0o1002) == 0o1002
+      if not usable:
+        echo "    SKIP: /tmp is not a sticky, world-writable directory owned by another account here"
+        skip()
+      else:
+        let digest = (
+          toHex(getCurrentProcessId().int64, 8) & toHex(getTime().toUnix, 16) &
+          toHex(getTime().nanosecond.int64, 16)
+        ).toLowerAscii
+        let id = "git-tree-sha1:" & digest
+        let lockExisted = fileExists(root / ".write-lock")
+        let layoutExisted = dirExists(root / "v1")
+        let unsigned = certificateText(id)
+        let signed = certificateText(id, signed = true)
+        let relay = putCertificate(root, unsigned)
+        checkpoint relay.problem
+        check not relay.ok
+        check "owned by uid" in relay.problem
+        let signer = putOwnSignedCertificate(root, signed)
+        checkpoint signer.problem
+        check not signer.ok
+        check "owned by uid" in signer.problem
+        check fileExists(root / ".write-lock") == lockExisted
+        check dirExists(root / "v1") == layoutExisted
+        check not dirExists(root / toNative(relativeDirOf(unsigned)))
+        check not dirExists(root / toNative(relativeDirOf(signed)))
+
+  test "an existing user root the owner made read-only is never written":
+    # The owner gave the root 0500. Transport §2.3 keeps an existing root's
+    # mode, so put must fail without repairing it, and leave no writer lock,
+    # no layout directory and no record behind.
+    when defined(windows):
+      echo "    SKIP: POSIX mode bits; a Windows root's access comes from its ACL"
+      skip()
+    else:
+      if geteuid() == 0:
+        echo "    SKIP: root writes into a 0500 directory"
+        skip()
+      else:
+        let dir = scratchDir()
+        defer:
+          setFilePermissions(dir / "store", {fpUserRead, fpUserWrite, fpUserExec})
+          cleanup(dir)
+        let root = dir / "store"
+        createDir(root)
+        setFilePermissions(root, {fpUserRead, fpUserExec})
+        let relay = putCertificate(root, certificateText(ContentX))
+        checkpoint relay.problem
+        check not relay.ok
+        check relay.problem.len > 0
+        let signer =
+          putOwnSignedCertificate(root, certificateText(ContentX, signed = true))
+        checkpoint signer.problem
+        check not signer.ok
+        check signer.problem.len > 0
+        check modeOf(root) == 0o500
+        check toSeq(walkDir(root)).len == 0
 
   test "put - reads a certificate from standard input; owner-only on a created user root":
     let dir = scratchDir()
