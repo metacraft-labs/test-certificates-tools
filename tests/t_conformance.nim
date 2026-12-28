@@ -181,6 +181,140 @@ proc checkContentGroup(vectors: string): seq[string] =
           result.add name & ": manifest over " & $scope & " natively gave `" &
             native.digest & "`"
 
+proc oidOf(repo: string, e: VectorEntry): string =
+  ## The object id an entry is recorded under: a gitlink's revision as is, a
+  ## blob written to ``repo``.
+  if e.mode == "160000":
+    e.content
+  else:
+    gitIn(repo, ["hash-object", "-w", "--stdin"], input = e.content).strip()
+
+proc checkContentState(
+    dir: string, state: ContentState, build: proc(repo: string): bool
+): seq[string] =
+  ## Every expected id of the content case ``dir``, computed as ``state`` in a
+  ## repository of each object format that ``build`` prepares. ``build``
+  ## answers false, having printed why, when this host cannot hold the case.
+  ## The repositories are left in place for inspection.
+  let name = dir.extractFilename
+  var repos = initTable[string, string]()
+  for expected in parseJson(readFile(dir / "expected.json")):
+    let (known, algorithm) = lookupAlgorithm(expected["algorithm"].getStr)
+    if not known:
+      continue # reported by checkContentGroup
+    var scope: seq[string]
+    if expected["paths"].kind == JArray:
+      for p in expected["paths"]:
+        scope.add p.getStr
+    let format = if algorithm == caGitTreeSha256: "sha256" else: "sha1"
+    if format notin repos:
+      let repo = newRepo(format)
+      echo "content/", name, " ", state.kind, " (", format, ") in ", repo
+      repos[format] = (if build(repo): repo else: "")
+    let repo = repos[format]
+    if repo.len == 0:
+      continue
+    let want = expected["id"].getStr
+    let computed = computeContentId(repo, state, algorithm, scope)
+    if computed.outcome != coComputed or computed.id != want:
+      result.add name & ": " & $state.kind & " " & $algorithm & " over " & $scope &
+        " gave `" & computed.id & "` (" & computed.problem & "), expected `" & want & "`"
+
+proc checkContentStaged(vectors: string): seq[string] =
+  ## The content vectors through the index being committed: the entries are
+  ## staged into the repository's own index, with nothing on disk.
+  for dir in caseDirs(vectors, "content"):
+    let entries = entriesOf(dir)
+    result.add checkContentState(
+      dir,
+      stagedState(),
+      proc(repo: string): bool =
+        var info = ""
+        for e in entries:
+          info.add e.mode & " " & oidOf(repo, e) & "\t" & e.path & "\0"
+        discard gitIn(repo, ["update-index", "-z", "--index-info"], input = info)
+        true,
+    )
+
+proc checkContentWorktree(vectors: string): seq[string] =
+  ## The content vectors through the working tree, from real files: every
+  ## path is first committed as a placeholder regular file, then written as
+  ## the vector has it (content, executable bit, symbolic link), so the id
+  ## depends on `add --update` reading each file's type and mode. A gitlink
+  ## is an empty directory with the revision recorded in the index
+  ## (`update-index --cacheinfo`), as a submodule that is not checked out.
+  for dir in caseDirs(vectors, "content"):
+    let name = dir.extractFilename
+    let entries = entriesOf(dir)
+    result.add checkContentState(
+      dir,
+      worktreeState(),
+      proc(repo: string): bool =
+        when defined(windows):
+          for e in entries:
+            if e.mode in ["100755", "120000"]:
+              echo "content/",
+                name,
+                ": working-tree derivation skipped: this host has no executable " &
+                  "bit or symbolic link for ",
+                e.mode,
+                " entry `",
+                e.path,
+                "`"
+              return false
+        var files: seq[string]
+        for e in entries:
+          createDir((repo / e.path).parentDir)
+          if e.mode == "160000":
+            createDir(repo / e.path)
+          else:
+            writeFile(repo / e.path, "placeholder\n")
+            files.add e.path
+        discard gitIn(repo, @["add", "--"] & files)
+        for e in entries:
+          if e.mode == "160000":
+            discard gitIn(
+              repo,
+              [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000," & e.content & "," & e.path,
+              ],
+            )
+        discard gitIn(repo, ["commit", "-q", "-m", "placeholders"])
+        for e in entries:
+          case e.mode
+          of "100644":
+            writeFile(repo / e.path, e.content)
+          of "100755":
+            writeFile(repo / e.path, e.content)
+            setFilePermissions(
+              repo / e.path,
+              {
+                fpUserRead, fpUserWrite, fpUserExec, fpGroupRead, fpGroupExec,
+                fpOthersRead, fpOthersExec,
+              },
+            )
+          of "120000":
+            # Made beside the placeholder and renamed over it, so the path
+            # changes type in one step.
+            createSymlink(e.content, repo / e.path & ".symlink")
+            moveFile(repo / e.path & ".symlink", repo / e.path)
+          else:
+            discard
+        # The filesystem must hold every path as a distinct file: one that
+        # folds names (Unicode normalisation, case) cannot hold this case.
+        for e in entries:
+          if e.mode in ["100644", "100755"] and readFile(repo / e.path) != e.content:
+            echo "content/",
+              name,
+              ": working-tree derivation skipped: this filesystem does not keep `",
+              e.path, "` apart from another path of the case"
+            return false
+        true,
+    )
+
 # ---------------------------------------------------------------------------
 # payload/
 # ---------------------------------------------------------------------------
@@ -673,6 +807,14 @@ suite "conformance vectors":
     for f in contentFailures:
       checkpoint f
     check contentFailures.len == 0
+    let stagedFailures = checkContentStaged(vectors)
+    for f in stagedFailures:
+      checkpoint f
+    check stagedFailures.len == 0
+    let worktreeFailures = checkContentWorktree(vectors)
+    for f in worktreeFailures:
+      checkpoint f
+    check worktreeFailures.len == 0
     let payloadFailures = checkPayloadGroup(vectors)
     for f in payloadFailures:
       checkpoint f
