@@ -73,8 +73,8 @@ else:
 
 type
   PutStepHook* = proc(attempt: int) {.closure.}
-    ## A test seam: called with the attempt number (0, then 1 on a retry)
-    ## once the temporary file is written and flushed, just before the rename.
+    ## A test seam: called with the attempt number (0, then 1 on a retry) at
+    ## one named step of a write (``beforeRename``, ``beforeInspect``).
     ## ``nil`` in production.
 
   WriterRole = enum
@@ -357,6 +357,7 @@ when not defined(windows):
       signed, system: bool,
       role: WriterRole,
       hook: PutStepHook,
+      inspectHook: PutStepHook,
   ): PutResult =
     result.relative = name.relativePath
     result.path = root / toNative(result.relative)
@@ -433,6 +434,8 @@ when not defined(windows):
         result.problem = "the existing certificate is not a regular file"
         return
       if exists:
+        if inspectHook != nil:
+          inspectHook(attempt)
         let shown = result.path
         let existingUid = st.st_uid
         let (keep, problem) = keepExisting(
@@ -462,6 +465,17 @@ when not defined(windows):
               existing.close(),
         )
         if problem.len > 0:
+          # A judgement of a file that left the store with its directory
+          # (a prune took it after it was found) is about nothing the store
+          # holds: Transport §2.5's one retry, as for every other loss of
+          # the directory. While the directory is still the store's, the
+          # problem is the stored file's and is reported.
+          if not stillInStore():
+            if attempt == 0:
+              continue
+            result.problem =
+              "the content directory disappeared twice while it was written"
+            return
           result.problem = problem
           return
         if keep:
@@ -580,6 +594,7 @@ else:
       signed, system: bool,
       role: WriterRole,
       hook: PutStepHook,
+      inspectHook: PutStepHook,
   ): PutResult =
     ## Path-based: Windows has no ``openat``. Only the user root is written
     ## here (see ``systemPutSupported``).
@@ -634,6 +649,8 @@ else:
         result.problem = "the existing certificate is not a regular file"
         return
       if fileExists(target):
+        if inspectHook != nil:
+          inspectHook(attempt)
         var problem: string
         (keep, problem) = keepExisting(
           role,
@@ -648,6 +665,14 @@ else:
               ("", "could not inspect the existing certificate: " & err.msg),
         )
         if problem.len > 0:
+          # As on POSIX: a judgement of a file whose directory has left the
+          # store costs one retry; otherwise the problem is reported.
+          if directoryLeftStore(identity, directoryIdentity(dir)):
+            if attempt == 0:
+              continue
+            result.problem =
+              "the content directory disappeared twice while it was written"
+            return
           result.problem = problem
           return
       if keep:
@@ -713,7 +738,7 @@ proc writeAs(
     root: string,
     bytes: string,
     system: bool,
-    beforeRename: PutStepHook,
+    beforeRename, beforeInspect: PutStepHook,
 ): PutResult =
   ## The one writer behind both entry points: name the certificate, then
   ## write it as ``role``.
@@ -739,19 +764,35 @@ proc writeAs(
   if not name.ok:
     return PutResult(problem: name.problem)
   writeRecord(
-    root, name, bytes, parsed.certificate.isSigned, system, role, beforeRename
+    root, name, bytes, parsed.certificate.isSigned, system, role, beforeRename,
+    beforeInspect,
   )
 
 proc putCertificate*(
-    root: string, bytes: string, system = false, beforeRename: PutStepHook = nil
+    root: string,
+    bytes: string,
+    system = false,
+    beforeRename: PutStepHook = nil,
+    beforeInspect: PutStepHook = nil,
 ): PutResult =
   ## Parse ``bytes`` as a certificate and write it under its Transport §2.2
   ## name in ``root`` (a user root, or with ``system`` a system partition),
   ## as a relay (Transport §2.3): an existing signed copy is kept.
-  writeAs(relayWriter, root, bytes, system, beforeRename)
+  ##
+  ## ``beforeRename`` and ``beforeInspect`` are test seams, ``nil`` in
+  ## production, called with the attempt number (0, then 1 on the retry):
+  ## ``beforeRename`` once the temporary file is written and flushed, just
+  ## before the rename; ``beforeInspect`` when a file is found under the
+  ## name, before it is judged (read by a relay, its owner checked by the
+  ## signing writer).
+  writeAs(relayWriter, root, bytes, system, beforeRename, beforeInspect)
 
 proc putOwnSignedCertificate*(
-    root: string, bytes: string, system = false, beforeRename: PutStepHook = nil
+    root: string,
+    bytes: string,
+    system = false,
+    beforeRename: PutStepHook = nil,
+    beforeInspect: PutStepHook = nil,
 ): PutResult =
   ## Write a certificate whose signature the CALLER made, as Transport §2.3's
   ## signing writer (Tooling §5): it replaces the file under the name.
@@ -774,8 +815,10 @@ proc putOwnSignedCertificate*(
   ## another account is refused and left unchanged. Everything else is
   ## ``putCertificate``'s: the same ``.write-lock``, the same atomic write and
   ## modes, the same retry after a prune, and in a system partition every
-  ## check a relay makes.
-  writeAs(signingWriter, root, bytes, system, beforeRename)
+  ## check a relay makes. ``beforeRename`` and ``beforeInspect`` are the same
+  ## test seams as ``putCertificate``'s; ``beforeInspect`` comes before the
+  ## owner check, the one judgement this writer makes of a stored file.
+  writeAs(signingWriter, root, bytes, system, beforeRename, beforeInspect)
 
 proc putFile*(root, path: string, system = false): PutResult =
   ## ``putCertificate`` over a file's contents.

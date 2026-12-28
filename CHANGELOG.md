@@ -60,6 +60,13 @@ before this file was started are in the git history.
   the path gone: a directory recreated at the same path made it report a
   failure, and a directory moved aside just before a successful rename left
   the record in a tree outside the store while the writer reported success.
+- A writer that found a stored copy under the record's name, and lost it to
+  a prune before it could judge it, now retries once into a recreated
+  directory (Transport §2.5). Before, a relay reported "could not inspect the
+  existing certificate: No such file or directory". A problem with a stored
+  copy whose directory is still in the store is reported, as before. The new
+  `beforeInspect` test seam of `putCertificate` and `putOwnSignedCertificate`
+  pins the interleaving.
 - A store root, and its writer lock, created under a umask that removes the
   owner's write bit are now `0700` and `0600`. Before, the root came out
   unwritable and `put` failed.

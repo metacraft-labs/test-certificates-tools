@@ -12,6 +12,10 @@
 ## * a_directory_recreated_at_the_same_path_is_retried_into — moved aside
 ##   and recreated at the same path before the writer's rename: the writer
 ##   tells the new directory from the one it wrote into and retries once.
+## * a_prune_between_finding_and_judging_the_stored_copy_costs_one_retry —
+##   for both writers, a prune at the ``beforeInspect`` seam: the writer
+##   retries once into a recreated directory instead of reporting the file
+##   it can no longer read.
 ## * a_removal_in_progress_cannot_reach_the_writers_retry — the same two
 ##   parties in lockstep, the pruner on a thread: the prune chooses the
 ##   directory, the writer's first attempt writes into it, the prune detaches
@@ -644,6 +648,46 @@ suite "prune":
     check pruned.leftovers == @[aside]
     check not dirExists(aside)
     check readFile(r.path) == text
+
+  test "a_prune_between_finding_and_judging_the_stored_copy_costs_one_retry":
+    # A writer finds a file under the record's name; before it judges that
+    # file (a relay reads it, the signing writer checks its owner), a prune
+    # takes the directory: renamed aside and deleted. The judgement is then
+    # about nothing the store holds, so it costs the one retry of
+    # Transport §2.5, into a directory the retry recreates, as every other
+    # loss of the directory does. Sampled by
+    # a_prune_racing_publishes_loses_no_record; here it is pinned.
+    for signer in [false, true]:
+      let dir = scratchDir()
+      defer:
+        cleanup(dir)
+      let store = dir / "store"
+      let text = certificateText(idOf(12), signed = true)
+      require putOwnSignedCertificate(store, text).ok
+      var attempts: seq[int]
+      var removed: seq[string]
+      let hook: PutStepHook = proc(attempt: int) =
+        attempts.add attempt
+        if attempt == 0:
+          # A clock two hours ahead, so the prune does not see the
+          # directory as being written into.
+          removed = pruneRoot(
+            store, keep = 0, now = getTime() + initDuration(hours = 2)
+          ).removed
+      let r =
+        if signer:
+          putOwnSignedCertificate(store, text, beforeInspect = hook)
+        else:
+          putCertificate(store, text, beforeInspect = hook)
+      checkpoint (if signer: "signer: " else: "relay: ") & r.problem
+      check removed == @[relativeDirOf(text)]
+      # Attempt 1 finds nothing under the name: the hook is not called again.
+      check attempts == @[0]
+      check r.ok
+      check r.retried
+      check not r.kept
+      check readFile(r.path) == text
+      check dotNames(store).len == 0
 
   test "the_windows_writer_retries_by_directory_identity":
     # The Windows writer has no descriptor to hold its directory by, so it
