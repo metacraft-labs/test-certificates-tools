@@ -302,16 +302,13 @@ proc detectWorktreeConditions(
   (true, refusals, "")
 
 proc detectUnmerged(
-    context: GitContext, toplevel, indexFile: string, scope: openArray[string]
+    context: GitContext, toplevel, indexFile: string
 ): tuple[ok: bool, refusals: seq[Refusal], problem: string] =
-  ## The one §3 condition of an index being committed: an unmerged entry has
-  ## no single content (and ``git write-tree`` refuses it).
-  let listing = git(
-    context,
-    toplevel,
-    @["--literal-pathspecs", "ls-files", "-z", "--unmerged", "--"] & @scope,
-    indexFile,
-  )
+  ## The one condition of an index being committed (Content-Id §5): an
+  ## unmerged entry anywhere in the index, within the scope or not, leaves no
+  ## commit being made (and ``git write-tree`` refuses it), so the whole index
+  ## is listed whatever the scope.
+  let listing = git(context, toplevel, ["ls-files", "-z", "--unmerged"], indexFile)
   if not listing.ok:
     return (false, @[], listing.failure)
   var paths: seq[string]
@@ -575,7 +572,9 @@ proc computeImpl(
         if state.kind == skWorktree:
           detectWorktreeConditions(context, toplevel, temporaryIndex, scope)
         else:
-          detectUnmerged(context, toplevel, temporaryIndex, scope)
+          # Content-Id §5: an index with an unmerged entry, within the scope
+          # or not, is no commit being made and has no content id.
+          detectUnmerged(context, toplevel, temporaryIndex)
       if not detected.ok:
         return failed(detected.problem)
       if detected.refusals.len > 0:

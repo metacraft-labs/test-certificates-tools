@@ -975,11 +975,15 @@ suite "find":
         check computed.id == ""
         check computed.refusals == @[Refusal(condition: ncUnmerged, paths: @["f"])]
         # Scoped away from the unmerged path, the working tree has an id. The
-        # staged state is not checked here: its recipe starts from the tree of
-        # the whole index (Content-Id §4.1), which `git write-tree` does not
-        # write while any entry is unmerged.
+        # index being committed has none, whatever the scope: git records no
+        # commit while any entry is unmerged (Content-Id §5).
+        let scopedAway = computeContentId(repo, state, algorithm, ["g"])
         if state.kind == skWorktree:
-          check computeContentId(repo, state, algorithm, ["g"]).outcome == coComputed
+          check scopedAway.outcome == coComputed
+        else:
+          check scopedAway.outcome == coNoContentId
+          check scopedAway.id == ""
+          check scopedAway.refusals == @[Refusal(condition: ncUnmerged, paths: @["f"])]
         check readFile(repo / ".git" / "index") == unmergedIndex
     check not fileExists(repo / ".git" / "index.lock")
 
