@@ -34,9 +34,9 @@
 import
   test_certificates/[
     sha256, toml, content_id, certificate, content_state, roots, put, find, prune,
-    layout, note_framing, notes, hook, scopes,
+    layout, note_framing, notes, hook, scopes, tree_guard,
   ]
 
 export
   sha256, toml, content_id, certificate, content_state, roots, put, find, prune, layout,
-  note_framing, notes, hook, scopes
+  note_framing, notes, hook, scopes, tree_guard

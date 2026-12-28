@@ -20,12 +20,20 @@
 ##
 ## The report says what was searched, so "nothing found" can be told apart
 ## from "looked in the wrong place" (Transport §5).
+##
+## Each candidate carries the bytes it was judged by. A caller that parses
+## or verifies a candidate uses them rather than reading ``path`` again,
+## which could meet a file replaced in between (a writer renames a new
+## record onto the name, Transport §2.3). Path callers ignore them.
+##
+## ``listContentDirs`` is the other query: the content directories of one
+## algorithm, for a reader that does not know the content id it wants.
 
-import std/[algorithm, os, strutils]
+import std/[algorithm, os, strutils, times]
 import ./[content_id, content_state, certificate, layout, roots]
 
 when not defined(windows):
-  import std/posix
+  import std/posix except Time
 
 type
   RootStatus* = enum
@@ -47,6 +55,9 @@ type
     parsed*: bool ## Whether it parsed as a certificate.
     signed*: bool ## When parsed: whether it carries a signature block.
     note*: string ## Why it is noteworthy (e.g. it did not parse).
+    bytes*: string
+      ## The file's contents as this search read them, which every field
+      ## above describes.
 
   Skipped* = object
     path*: string
@@ -93,6 +104,37 @@ proc accessState(path: string): tuple[exists, denied: bool, problem: string] =
       return (false, false, "")
     (false, true, "'" & path & "' cannot be examined: " & $strerror(e))
 
+proc reachStoreDir(
+    root, relative: string
+): tuple[status: RootStatus, directory, problem: string] =
+  ## Walk from ``root`` down to ``relative`` (``/``-separated), telling an
+  ## absent directory from one hidden by an unreadable directory on the way,
+  ## which makes everything below it LOOK absent (Transport §2.4). The status
+  ## is ``rsListed`` when the directory exists and may now be listed.
+  result.directory = root / toNative(relative)
+  var probe = root
+  let rootState = accessState(root)
+  if rootState.denied:
+    return (rsUnreadable, result.directory, rootState.problem)
+  if not rootState.exists:
+    return (rsAbsent, result.directory, "")
+  for part in relative.split('/'):
+    try:
+      for _ in walkDir(probe, checkDir = true):
+        break
+    except OSError as err:
+      return (
+        rsUnreadable, result.directory, "'" & probe & "' could not be read: " & err.msg
+      )
+    let next = probe / part
+    let state = accessState(next)
+    if state.denied:
+      return (rsUnreadable, result.directory, state.problem)
+    if not state.exists:
+      return (rsAbsent, result.directory, "")
+    probe = next
+  result.status = rsListed
+
 proc searchRoot(
     label, root, algorithm, digest: string
 ): tuple[search: RootSearch, files: seq[string]] =
@@ -101,38 +143,13 @@ proc searchRoot(
     result.search.status = rsUnresolved
     result.search.problem = "the " & label & " root could not be resolved"
     return
-  let relative = contentDirRelative(algorithm, digest)
-  let dir = root / toNative(relative)
+  let reached = reachStoreDir(root, contentDirRelative(algorithm, digest))
+  let dir = reached.directory
   result.search.directory = dir
-  # Walk down from the root: an unreadable directory on the way makes
-  # everything below it LOOK absent, and must be reported as unreadable.
-  var probe = root
-  let rootState = accessState(root)
-  if rootState.denied:
-    result.search.status = rsUnreadable
-    result.search.problem = rootState.problem
+  if reached.status != rsListed:
+    result.search.status = reached.status
+    result.search.problem = reached.problem
     return
-  if not rootState.exists:
-    result.search.status = rsAbsent
-    return
-  for part in relative.split('/'):
-    try:
-      for _ in walkDir(probe, checkDir = true):
-        break
-    except OSError as err:
-      result.search.status = rsUnreadable
-      result.search.problem = "'" & probe & "' could not be read: " & err.msg
-      return
-    let next = probe / part
-    let state = accessState(next)
-    if state.denied:
-      result.search.status = rsUnreadable
-      result.search.problem = state.problem
-      return
-    if not state.exists:
-      result.search.status = rsAbsent
-      return
-    probe = next
   var names: seq[string]
   try:
     for kind, path in walkDir(dir, checkDir = true):
@@ -181,7 +198,7 @@ proc findById*(roots: StoreRoots, contentId: string): FindReport =
           reason: "byte-identical to the copy already found under the same name",
         )
         continue
-      var candidate = Candidate(path: path, label: label)
+      var candidate = Candidate(path: path, label: label, bytes: bytes)
       let parsed = parseCertificate(bytes)
       if parsed.ok:
         if parsed.certificate.content != contentId:
@@ -252,3 +269,85 @@ proc find*(roots: StoreRoots, query: FindQuery): FindReport =
     return
   result = findById(roots, computed.id)
   result.computed = computed
+
+type
+  ContentDirEntry* = object
+    digest*: string ## The directory's name: a content id's digest.
+    modified*: Time
+      ## When the directory last changed: writing a record into it updates
+      ## it (Transport §2.5). This library's put also touches it when it
+      ## keeps an existing copy, which the standard does not require.
+
+  ContentDirListing* = object
+    root*: string
+    directory*: string ## ``<root>/v1/<algorithm>``.
+    status*: RootStatus
+      ## ``rsListed``, ``rsAbsent`` (no root or no such directory: an empty
+      ## listing), ``rsUnreadable`` (it, or a directory on the way, exists
+      ## and cannot be read: never an empty listing), or ``rsUnresolved``
+      ## (``root`` is empty).
+    entries*: seq[ContentDirEntry] ## Newest first; equal times by digest.
+    ignored*: seq[string]
+      ## Names in the directory that are not content directories of the
+      ## algorithm: files, and names that are no digest (Content-Id §1).
+      ## A ``.``-name (a prune's rename aside, Transport §2.5) is passed over
+      ## without being listed here.
+    problems*: seq[string] ## Why it could not be listed, or an entry examined.
+
+proc listContentDirs*(root, algorithm: string): ContentDirListing =
+  ## The content directories of ``algorithm`` in one store root
+  ## (``<root>/v1/<algorithm>/<digest>``, Transport §2.2), for a reader that
+  ## does not know the content id it wants, such as a gate looking for
+  ## certified content that differs from what it judges only in files it
+  ## manages. It reads no record: one listing, one ``stat`` per entry. A
+  ## caller that wants a directory's records looks its id up with
+  ## ``findById``.
+  ##
+  ## ``algorithm`` is any portable identifier (Content-Id §1), known or not;
+  ## one that is not is reported and nothing is listed.
+  result.root = root
+  if root.len == 0:
+    result.status = rsUnresolved
+    result.problems.add "the store root could not be resolved"
+    return
+  if not isSafeStoreComponent(algorithm):
+    result.status = rsAbsent
+    result.problems.add "`" & algorithm &
+      "` is not a portable algorithm identifier (Content-Id §1)"
+    return
+  let reached = reachStoreDir(root, LayoutVersion & "/" & algorithm)
+  result.directory = reached.directory
+  if reached.status != rsListed:
+    result.status = reached.status
+    if reached.problem.len > 0:
+      result.problems.add reached.problem
+    return
+  var found: seq[ContentDirEntry]
+  try:
+    for kind, path in walkDir(result.directory, checkDir = true):
+      let name = path.extractFilename
+      if name.startsWith("."):
+        continue
+      if kind notin {pcDir, pcLinkToDir} or
+          parseContentId(algorithm & ":" & name).form == cifMalformed:
+        result.ignored.add name
+        continue
+      try:
+        found.add ContentDirEntry(
+          digest: name, modified: getLastModificationTime(extendedPath(path))
+        )
+      except OSError as err:
+        result.problems.add "'" & path & "' could not be examined: " & err.msg
+  except OSError as err:
+    result.status = rsUnreadable
+    result.problems.add "'" & result.directory & "' could not be listed: " & err.msg
+    return
+  found.sort(
+    proc(a, b: ContentDirEntry): int =
+      result = cmp(b.modified, a.modified)
+      if result == 0:
+        result = cmp(a.digest, b.digest)
+  )
+  result.status = rsListed
+  result.entries = found
+  result.ignored.sort()

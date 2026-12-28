@@ -113,6 +113,16 @@ written).
 Library: `putCertificate(root, bytes, system = false): PutResult`,
 `putFile(root, path, system = false): PutResult`.
 
+A certificate never belongs in the working tree it attests, and `put` itself
+cannot check that, because it knows no repository. A producer calls
+`rootInsideRepository(root, repository, host)` before it delivers. It reports
+a root that is the directory the tests ran in, the top level of its working
+tree (asked of git through the `ContentIdHost`), or a directory below either.
+`rootInsideTree` and `pathIsInside` are the same check over paths. Symbolic
+links are resolved on Linux and macOS, but not on Windows, where a root
+reached through a link or junction into the repository is not caught. Case is
+ignored on Windows and macOS.
+
 `putOwnSignedCertificate(root, bytes, system = false): PutResult` is the
 signing writer, for a producer delivering a certificate whose signature it
 made itself. No command, hook or notes operation calls it. Only the process
@@ -181,7 +191,17 @@ otherwise an incomplete search takes precedence over absence.
 Library: `find(roots, FindQuery): FindReport` and `findById(roots, id)`;
 the report's `outcome` distinguishes `foFound`, `foNone`, `foUncomputable`
 and `foIncomplete`. `computeContentId(repository, state, [algorithm,] scope)` computes an id on
-its own.
+its own. Each candidate carries the bytes the search read (`Candidate.bytes`),
+which every other field describes. A caller that parses or verifies a
+candidate should use them rather than read its `path` again, because a writer
+may have renamed a new record onto the name in between.
+
+`listContentDirs(root, algorithm): ContentDirListing` lists the content
+directories of one algorithm in one root (`<root>/v1/<algorithm>/<digest>`),
+newest first, for a reader that does not know the content id it wants. It
+reads no record. Names that are not a digest of the algorithm are listed as
+ignored, and an unreadable directory on the way is reported, never shown as an
+empty listing.
 
 A program that runs git through its own process host, or a git of its own,
 passes a `ContentIdHost` (`host` of `computeContentId`, `headContentIds` and
