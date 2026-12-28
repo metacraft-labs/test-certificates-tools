@@ -15,6 +15,10 @@
 ##   date and the temporary directory go through ``ContentIdFiles``; a
 ##   failing file operation is a reported failure, never an exception.
 ## * library_host_seam_rewords_refusals
+## * library_host_seam_covers_prune_protection — ``pruneProtection`` (what
+##   ``prune`` keeps) runs every command through the host, over a repository
+##   that declares a scope, and a host that refuses every command makes it
+##   fail, so a prune would remove nothing.
 ##
 ## The hosts here are not mocks of git or of the filesystem: each wraps the
 ## default runner or file access, which run the real git and the real
@@ -270,3 +274,48 @@ suite "content-id host seam":
     for p in report.problems:
       found = found or "; outside the checked-out part: out/b.txt" in p
     check found
+
+  test "library_host_seam_covers_prune_protection":
+    let gitExe = findExe("git")
+    require gitExe.len > 0
+    let repo = newRepo()
+    createDir(repo / "src")
+    createDir(repo / "lib")
+    writeFile(repo / "src" / "a.c", "int a;\n")
+    writeFile(repo / "lib" / "b.c", "int b;\n")
+    writeFile(repo / "README", "prune\n")
+    commitAll(repo, "base")
+    discard gitIn(repo, ["config", "testCertificatesScope.code.path", "src"])
+    echo "prune protection in ", repo
+    let expected = pruneProtection(repo, @[@["lib"]])
+    require expected.ok
+    # HEAD's tree unscoped, in `lib` and in the declared `src`, in both
+    # algorithms: six distinct ids.
+    check expected.ids.len == 6
+
+    # With no git on PATH, only the host can run one.
+    let recorder = Recorder()
+    let host = recordingHost(recorder, gitExe)
+    let noGit = scratchDir("tcert-seam-nogit-")
+    let savedPath = getEnv("PATH")
+    putEnv("PATH", noGit)
+    var answer: HeadContentIds
+    try:
+      answer = pruneProtection(repo, @[@["lib"]], host)
+    finally:
+      putEnv("PATH", savedPath)
+    checkpoint answer.problem
+    check answer == expected
+    var readDeclaration = false
+    for call in recorder.calls:
+      readDeclaration = readDeclaration or "--get-regexp" in call.args
+    check readDeclaration
+
+    # A host that runs nothing: no protection, so a prune removes nothing.
+    let refusing = ContentIdHost(
+      runGit: proc(call: GitInvocation): GitRun =
+        GitRun(started: false, failure: "this host runs no git")
+    )
+    let refused = pruneProtection(repo, @[@["lib"]], refusing)
+    check not refused.ok
+    check "this host runs no git" in refused.problem

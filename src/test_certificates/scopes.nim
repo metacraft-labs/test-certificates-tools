@@ -285,7 +285,7 @@ proc scopedTrees*(
     result.trees[root] = perScope
 
 proc pruneProtection*(
-    repository: string, explicit: seq[seq[string]] = @[]
+    repository: string, explicit: seq[seq[string]] = @[], host = ContentIdHost()
 ): HeadContentIds =
   ## What ``prune`` keeps for ``repository`` (Tooling §2, Transport §2.5):
   ## ``headContentIds`` for the unscoped state and every ``explicit`` scope,
@@ -294,11 +294,12 @@ proc pruneProtection*(
   ## repository or no ``HEAD`` there is nothing to protect and the
   ## declaration is not read (outside a repository git would read only the
   ## user's and the system's configuration). An invalid declaration is a
-  ## failure: pruning must then remove nothing.
-  result = headContentIds(repository, explicit)
+  ## failure: pruning must then remove nothing. Every git command and file
+  ## probe goes through ``host`` (``content_state.ContentIdHost``).
+  result = headContentIds(repository, explicit, host)
   if not result.ok or result.tree.len == 0:
     return
-  let declared = declaredScopes(repository)
+  let declared = declaredScopes(repository, gitContext(host))
   if not declared.ok:
     return HeadContentIds(
       problem: "invalid scope declaration: " & declared.problems.join("; ")
@@ -306,5 +307,5 @@ proc pruneProtection*(
   var more: seq[seq[string]]
   for s in declared.scopes:
     more.add s.paths
-  if not addTreeContentIds(result, repository, more):
+  if not addTreeContentIds(result, repository, more, host):
     return HeadContentIds(problem: result.problem)
