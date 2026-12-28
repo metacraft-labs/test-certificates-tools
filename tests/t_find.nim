@@ -3,6 +3,7 @@
 ##
 ## * find_unions_user_and_system_roots
 ## * find_staged_and_worktree_compute_the_content_id_without_touching_the_index
+## * a_partially_staged_file_has_its_staged_and_its_working_tree_content
 ## * worktree_id_of_a_sparse_checkout_refuses_absent_files_in_scope
 ## * worktree_id_refuses_a_file_written_back_outside_the_sparse_checkout
 ## * staged_id_of_a_partial_clone_needs_no_missing_blob
@@ -268,6 +269,45 @@ suite "find":
     # ... and staging still holds exactly what it held.
     check gitIn(repo, ["diff", "--cached", "--name-only"]).strip().splitLines() ==
       @["a.txt", "c.txt"]
+
+  test "a_partially_staged_file_has_its_staged_and_its_working_tree_content":
+    # Content-Id §5: the staged state is the index as a commit records it,
+    # the working-tree state what `commit -a` would record. A file staged and
+    # then edited again has a different blob in each, and computing either
+    # leaves the working tree, the index and `git status` as they were.
+    let repo = newRepo()
+    defer:
+      cleanup(repo)
+    writeFile(repo / "f.txt", "committed\n")
+    writeFile(repo / "g.txt", "g\n")
+    commitAll(repo, "base")
+    writeFile(repo / "f.txt", "staged\n")
+    discard gitIn(repo, ["add", "f.txt"])
+    writeFile(repo / "f.txt", "edited after staging\n")
+    let status = gitIn(repo, ["status", "--porcelain"])
+    require status == "MM f.txt\n"
+    let indexBytes = readFile(repo / ".git" / "index")
+    let staged = [("f.txt", "staged\n"), ("g.txt", "g\n")]
+    let edited = [("f.txt", "edited after staging\n"), ("g.txt", "g\n")]
+    proc manifestOf(files: openArray[(string, string)]): string =
+      var entries: seq[ManifestEntry]
+      for (path, content) in files:
+        entries.add ManifestEntry(
+          path: path, mode: "100644", contentSha256: sha256Hex(content)
+        )
+      "manifest-v1-sha256:" & manifestDigest(entries).digest
+
+    for (state, files) in [(stagedState(), staged), (worktreeState(), edited)]:
+      checkpoint $state.kind
+      let tree = computeContentId(repo, state)
+      check tree.outcome == coComputed
+      check tree.id == "git-tree-sha1:" & treeOfFreshRepo(files)
+      let manifest = computeContentId(repo, state, caManifestV1Sha256)
+      check manifest.outcome == coComputed
+      check manifest.id == manifestOf(files)
+      check readFile(repo / "f.txt") == "edited after staging\n"
+      check readFile(repo / ".git" / "index") == indexBytes
+      check gitIn(repo, ["status", "--porcelain"]) == status
 
   test "the working-tree id reads content, not stat data (racy git)":
     when defined(windows):
@@ -874,6 +914,10 @@ suite "find":
     run = runCliProcess(["find", "--worktree"], env, cwd = repo)
     check run.exitCode == 2
     check "assume-unchanged: f" in run.errors
+    # Scoped away from the flagged path, the state has an id; scoped to it,
+    # it is refused.
+    check computeContentId(repo, worktreeState(), ["g"]).outcome == coComputed
+    check computeContentId(repo, worktreeState(), ["f"]).outcome == coNoContentId
     discard gitIn(repo, ["update-index", "--no-assume-unchanged", "f"])
     discard gitIn(repo, ["update-index", "--skip-worktree", "g"])
     run = runCliProcess(["find", "--worktree"], env, cwd = repo)
