@@ -2,7 +2,14 @@
 ##
 ## 1. The directories are created as needed. A user root created here is
 ##    readable and writable by its owner only (``0700``), and so is every
-##    directory created below it; record files are ``0600``.
+##    directory created below it; record files and the writer lock are
+##    ``0600``. Each mode is set on the new entry's descriptor, so the umask
+##    cannot narrow it. That holds while the umask leaves the owner read
+##    permission (``0377`` included): a new directory is opened, and given
+##    its mode, before anything is created in it. A umask that takes the
+##    owner's read permission away (``0477``) leaves a new directory that
+##    cannot be opened, and the write fails rather than publish with other
+##    modes.
 ## 2. The record is written under a temporary name in the SAME directory,
 ##    beginning with ``.`` and not ending in ``.toml``.
 ## 3. It is flushed (``fsync``), then renamed onto its final name.
@@ -80,39 +87,64 @@ when not defined(windows):
   proc errorText(context: string): string =
     context & ": " & $strerror(errno)
 
+  proc closeFd(fd: cint) =
+    if fd >= 0:
+      discard posix.close(fd)
+
   const LockCreateAttempts = 200
     ## With a 1 ms pause between attempts: far longer than the creation
     ## race below lasts, and short enough to fail promptly if it does not end.
 
-  proc openLockFile(rootFd: cint, mode: cint): cint =
+  proc openLockFile(
+      rootFd: cint, policy: StorePolicy
+  ): tuple[fd: cint, problem: string] =
     ## Open, creating it if missing, the root's persistent writer lock.
-    ## On macOS, when several writers create the same lock at once (the
-    ## first publishers into a new root), a losing ``open(O_CREAT)`` has been
-    ## seen to fail with ENOENT although the directory it names exists: CI
-    ## run 40879149840, two of sixteen concurrent publishers. ENOENT is
-    ## retried, but only while ``rootFd`` still names a directory that has
-    ## a name in the file system: a removed root is a real ENOENT and fails
-    ## at once. ``errno`` is that of the last ``openat`` on failure.
+    ##
+    ## The writer that creates the lock sets its mode on the descriptor
+    ## (``applyPolicy``): ``open``'s mode argument is narrowed by the umask,
+    ## and a lock the umask left without owner write (``0400`` under
+    ## ``0277``) could be opened by no later writer. Creation is therefore
+    ## exclusive, so a writer knows whether the lock is its own; an existing
+    ## lock keeps its mode (Transport §2.3 refuses to repair metadata).
+    ##
+    ## Two transient failures are retried while ``rootFd`` still names a
+    ## directory with a name in the file system:
+    ##
+    ## * EACCES on an existing lock, which another writer has created and
+    ##   not yet given its mode. A lock that stays unwritable fails once the
+    ##   attempts run out.
+    ## * ENOENT from the creating ``open``. On macOS, when several writers
+    ##   create the same lock at once (the first publishers into a new root),
+    ##   a losing ``open(O_CREAT)`` has been seen to fail with ENOENT although
+    ##   the directory it names exists: CI run 40879149840, two of sixteen
+    ##   concurrent publishers. A removed root is a real ENOENT and fails at
+    ##   once.
+    let flags = O_RDWR or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK
     for attempt in 1 .. LockCreateAttempts:
-      result = openat(
-        rootFd,
-        ".write-lock",
-        O_RDWR or O_CREAT or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK,
-        mode,
-      )
-      if result >= 0 or errno != ENOENT or attempt == LockCreateAttempts:
-        return
+      let created =
+        openat(rootFd, ".write-lock", flags or O_CREAT or O_EXCL, cint(policy.fileMode))
+      if created >= 0:
+        let problem = applyPolicy(created, policy, directory = false)
+        if problem.len > 0:
+          closeFd(created)
+          return (cint(-1), problem)
+        return (created, "")
+      var retry = errno == ENOENT
+      if errno == EEXIST:
+        let existing = openat(rootFd, ".write-lock", flags)
+        if existing >= 0:
+          return (existing, "")
+        retry = errno == EACCES or errno == ENOENT
+      if not retry or attempt == LockCreateAttempts:
+        return (cint(-1), errorText("could not open the store writer lock"))
+      let savedErrno = errno
       var st: Stat
       if fstat(rootFd, st) != 0 or st.st_nlink == 0:
-        errno = ENOENT
-        return
+        errno = savedErrno
+        return (cint(-1), errorText("could not open the store writer lock"))
       sleep(1)
 
   proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
-
-  proc closeFd(fd: cint) =
-    if fd >= 0:
-      discard posix.close(fd)
 
   type DirOpen = object
     fd: cint
@@ -205,12 +237,22 @@ when not defined(windows):
   ): tuple[fd: cint, policy: StorePolicy, problem: string] =
     ## The root's directory descriptor, and the modes for what is created
     ## below it.
+    ##
+    ## A user root this call creates is made ``0700`` on its descriptor once
+    ## it is open: ``mkdir``'s mode is narrowed by the umask, which would
+    ## otherwise decide the root's mode (``0500`` under ``0277``, a root no
+    ## writer could create its lock in). An existing root keeps the mode its
+    ## owner gave it (Transport §2.3). The root's missing parents are not
+    ## part of the store and take the platform's defaults.
+    var created = false
     if not system and not dirExists(root):
       try:
         let parent = root.parentDir
         if parent.len > 0 and not dirExists(parent):
           createDir(parent)
-        if mkdir(root.cstring, Mode(UserDirMode)) != 0 and errno != EEXIST:
+        if mkdir(root.cstring, Mode(UserDirMode)) == 0:
+          created = true
+        elif errno != EEXIST:
           return (
             cint(-1),
             StorePolicy(),
@@ -242,6 +284,11 @@ when not defined(windows):
     if checked.problem.len > 0:
       closeFd(fd)
       return (cint(-1), StorePolicy(), checked.problem)
+    if created:
+      let problem = applyPolicy(fd, checked.policy, directory = true)
+      if problem.len > 0:
+        closeFd(fd)
+        return (cint(-1), StorePolicy(), problem)
     (fd, checked.policy, "")
 
   proc writeRecord(
@@ -278,9 +325,9 @@ when not defined(windows):
           return
       # Every writer, including a signer, locks this persistent root file.
       # Never unlink it: waiters must continue to name the same inode.
-      let lockFd = openLockFile(rootFd, cint(opened.policy.fileMode))
+      let (lockFd, lockOpenProblem) = openLockFile(rootFd, opened.policy)
       if lockFd < 0:
-        result.problem = errorText("could not open the store writer lock")
+        result.problem = lockOpenProblem
         return
       defer:
         closeFd(lockFd)

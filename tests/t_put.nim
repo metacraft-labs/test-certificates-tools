@@ -12,6 +12,14 @@
 ##   replaced, never followed.
 ## * The replacement rules, ``put -``, owner-only permissions on a created
 ##   user root, and the records ``put`` refuses.
+## * a_created_user_store_is_owner_only_under_any_umask — ``put`` runs in a
+##   child process under umask ``0377``, ``0277``, ``0077`` and ``0022``
+##   (``0377`` takes the owner's write and search away too): twice into a
+##   new user root, so the second put reopens the writer lock the first
+##   created. Each succeeds, and what it created is ``0700`` (directories)
+##   and ``0600`` (records and the lock), while an existing root keeps the
+##   mode its owner gave it. The umask is set in a child because it is
+##   process-wide, and this suite runs publishers concurrently with itself.
 ##
 ## No mocks.
 
@@ -328,6 +336,74 @@ suite "put":
       check modeOf(root) == 0o700
       check modeOf(root / "v1") == 0o700
       check modeOf(run.output.strip()) == 0o600
+
+  test "a_created_user_store_is_owner_only_under_any_umask":
+    # Transport §2.3 step 1: newly created user-store directories, the root
+    # included, are 0700 and new records 0600 on POSIX. Conformance §5 row
+    # "a newly created user root" asks for owner-only access, and only
+    # explicit modes on what was created can give that whatever the umask.
+    # Windows has no umask: its user root's access comes from the owner
+    # and the inherited ACL (windows_owner), not from creation mode bits.
+    when not defined(windows):
+      let first = certificateText(ContentX)
+      let second =
+        certificateText("git-tree-sha1:2222222222222222222222222222222222222222")
+      proc putUnder(mask, root, text: string): CliRun =
+        let run = runProcess(
+          "sh",
+          ["-c", "umask " & mask & "; exec \"$0\" put -", cliBinary()],
+          getCurrentDir(),
+          storeEnv(root),
+          text,
+        )
+        CliRun(exitCode: run.exitCode, output: run.stdout, errors: run.stderr)
+
+      for mask in ["0377", "0277", "0077", "0022"]:
+        let dir = scratchDir()
+        defer:
+          cleanup(dir)
+        let root = dir / "store" # its parent exists: the root is created
+        for text in [first, second]:
+          let run = putUnder(mask, root, text)
+          checkpoint "umask " & mask & ": " & run.errors
+          check run.exitCode == 0
+          let record = root / relativeOf(text)
+          check run.output.strip() == record
+          check readFile(record) == text
+          check modeOf(record) == 0o600
+          let parts = relativeOf(text).split('/') # v1, algorithm, digest, file
+          var level = root
+          check modeOf(level) == 0o700
+          for part in parts[0 .. 2]:
+            level = level / part
+            check modeOf(level) == 0o700
+        check modeOf(root / ".write-lock") == 0o600
+        # The lock and the records are the only regular files, and no
+        # temporary file is left behind.
+        var files: seq[string]
+        for path in walkDirRec(root, relative = true):
+          files.add path
+        check files.len == 3
+
+      # An existing root keeps its configured permissions (Transport §2.3);
+      # only what put creates below it is owner-only.
+      block:
+        let dir = scratchDir()
+        defer:
+          cleanup(dir)
+        let root = dir / "store"
+        createDir(root)
+        setFilePermissions(
+          root, {fpUserRead, fpUserWrite, fpUserExec, fpGroupRead, fpGroupExec}
+        )
+        let run = putUnder("0277", root, first)
+        checkpoint run.errors
+        check run.exitCode == 0
+        check modeOf(root) == 0o750
+        check modeOf(root / "v1") == 0o700
+        check modeOf(root / relativeOf(first)) == 0o600
+    else:
+      skip()
 
   test "a content directory past 248 characters is created under a deep root":
     # Windows: CreateDirectoryW refuses a plain path past 248 characters
