@@ -729,6 +729,10 @@ suite "find":
         let computed = computeContentId(repo, state, algorithm)
         check computed.outcome == coComputed
         check gitDirFiles() == before
+        # Scoped: the scoped tree is built in an index of its own.
+        let scoped = computeContentId(repo, state, algorithm, ["a.txt"])
+        check scoped.outcome == coComputed
+        check gitDirFiles() == before
     check gitIn(repo, ["status", "--porcelain"]).len > 0 # the index still reads
     # The control: git itself, writing this index, does change the files.
     discard gitIn(repo, ["add", "b.txt"])
@@ -950,11 +954,19 @@ suite "find":
       check "unmerged entries: f" in run.errors
       check readFile(repo / ".git" / "index") == unmergedIndex
     for state in [stagedState(), worktreeState()]:
-      let computed = computeContentId(repo, state)
-      check computed.outcome == coNoContentId
-      check computed.id == ""
-      check computed.refusals == @[Refusal(condition: ncUnmerged, paths: @["f"])]
-      check readFile(repo / ".git" / "index") == unmergedIndex
+      for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+        checkpoint $state.kind & " " & $algorithm
+        let computed = computeContentId(repo, state, algorithm)
+        check computed.outcome == coNoContentId
+        check computed.id == ""
+        check computed.refusals == @[Refusal(condition: ncUnmerged, paths: @["f"])]
+        # Scoped away from the unmerged path, the working tree has an id. The
+        # staged state is not checked here: its recipe starts from the tree of
+        # the whole index (Content-Id §4.1), which `git write-tree` does not
+        # write while any entry is unmerged.
+        if state.kind == skWorktree:
+          check computeContentId(repo, state, algorithm, ["g"]).outcome == coComputed
+        check readFile(repo / ".git" / "index") == unmergedIndex
     check not fileExists(repo / ".git" / "index.lock")
 
     # Usage errors have their own status and precede content-id computation.
