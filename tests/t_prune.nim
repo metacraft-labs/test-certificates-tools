@@ -9,6 +9,9 @@
 ##   Both parties are the real code operating on the real filesystem; the
 ##   seams only decide when each runs, which a test of a race needs and
 ##   cannot get reliably from scheduling.
+## * a_directory_recreated_at_the_same_path_is_retried_into — moved aside
+##   and recreated at the same path before the writer's rename: the writer
+##   tells the new directory from the one it wrote into and retries once.
 ## * a_removal_in_progress_cannot_reach_the_writers_retry — the same two
 ##   parties in lockstep, the pruner on a thread: the prune chooses the
 ##   directory, the writer's first attempt writes into it, the prune detaches
@@ -32,6 +35,7 @@
 import std/[algorithm, osproc, sequtils, streams, strtabs, unittest]
 import ./helpers
 import test_certificates
+import test_certificates/directory_identity # internal: not exported by the package
 
 const
   RaceRootVariable = "T_PRUNE_RACE_ROOT"
@@ -603,6 +607,59 @@ suite "prune":
     check pruned.removed.len == 0 # the fresh directory is being written into
     check not dirExists(aside)
 
+  test "a_directory_recreated_at_the_same_path_is_retried_into":
+    # The race above, one step further: after the prune moved the directory
+    # aside, another producer recreated it at the same path before this
+    # writer's rename. The path exists again, so only the directory's
+    # identity (POSIX) or the writer's vanished temporary file (Windows)
+    # shows that the write went, or would go, into the tree that left the
+    # store. The writer must retry once, into the new directory
+    # (Transport §2.5).
+    let dir = scratchDir()
+    defer:
+      cleanup(dir)
+    let store = dir / "store"
+    let text = certificateText(idOf(11))
+    let contentDir = store / toNative(relativeOf(text)).parentDir
+    let aside = contentDir.parentDir / (".x" & RemovalMarker & "recreated")
+    var attempts: seq[int]
+    let hook: PutStepHook = proc(attempt: int) =
+      attempts.add attempt
+      if attempt == 0:
+        moveDir(contentDir, aside)
+        createDir(contentDir)
+        setFilePermissions(contentDir, {fpUserRead, fpUserWrite, fpUserExec})
+    let r = putCertificate(store, text, beforeRename = hook)
+    checkpoint r.problem
+    check attempts == @[0, 1]
+    check r.ok
+    check r.retried
+    check r.path.parentDir == contentDir
+    check readFile(r.path) == text
+    # The first attempt's file went with the moved tree: one entry, a record
+    # on POSIX (renamed into the tree it held) or the temporary file on
+    # Windows. Either way a leftover any prune deletes.
+    check toSeq(walkDir(aside)).len == 1
+    let pruned = pruneRoot(store, keep = 0, now = getTime())
+    check pruned.leftovers == @[aside]
+    check not dirExists(aside)
+    check readFile(r.path) == text
+
+  test "the_windows_writer_retries_by_directory_identity":
+    # The Windows writer has no descriptor to hold its directory by, so it
+    # compares the directory's identity when the attempt began with what is
+    # at the path after the rename, after a keep and after a failed rename.
+    # The decision is pure, so it is checked here on every platform; the
+    # writer itself runs only on Windows.
+    let written = "7:4096"
+    check not directoryLeftStore(written, written) # still the store's
+    check directoryLeftStore(written, "") # moved aside, nothing at the path
+    check directoryLeftStore(written, "7:8192") # recreated at the same path
+    check directoryLeftStore(written, "8:4096") # another volume's directory
+    # An identity unreadable at the start decides nothing.
+    check not directoryLeftStore("", "")
+    check not directoryLeftStore("", written)
+
   test "a content directory whose records pass MAX_PATH is removed whole":
     # Windows: the directory renamed aside for removal fits under MAX_PATH
     # (260) while the record inside it does not. Removing the tree by the
@@ -620,21 +677,30 @@ suite "prune":
     let suffix = removalName(digest).len # the renamed-aside name's length
     let rootLen = asideTarget - suffix - len("/v1/git-tree-sha256/")
     let padLen = rootLen - dir.len - 1
-    require padLen >= 1 # the scratch directory leaves room for the layout
-    let root = dir / repeat('p', padLen)
-    let stored = putCertificate(root, certificateText(id))
-    require stored.ok
-    let asideLen = stored.path.parentDir.parentDir.len + 1 + suffix
-    checkpoint "renamed-aside directory: " & $asideLen & " characters"
-    require asideLen in 195 ..< 230
-    require asideLen + 1 + stored.path.extractFilename.len >= 260
-    ageTree(stored.path.parentDir, 1000)
-    let run = runCliProcess(["prune", "--keep", "0"], storeEnv(root), cwd = dir)
-    checkpoint run.errors
-    check run.exitCode == 0
-    check run.output.strip() == "v1/git-tree-sha256/" & digest
-    check contentDirs(root).len == 0
-    check dotNames(root).len == 0
+    if padLen < 1:
+      # The layout is placed from the caller's temporary directory; a long
+      # one (TMPDIR under a deep scratch path) leaves no room to put the
+      # renamed-aside directory inside the window. That is the caller's
+      # environment, not a fault of the prune.
+      echo "    SKIP: the temporary directory '" & dir & "' is " & $dir.len &
+        " characters, too long to place the renamed-aside directory at " & $asideTarget &
+        "; run with a shorter TMPDIR (TEMP on Windows)"
+      skip()
+    else:
+      let root = dir / repeat('p', padLen)
+      let stored = putCertificate(root, certificateText(id))
+      require stored.ok
+      let asideLen = stored.path.parentDir.parentDir.len + 1 + suffix
+      checkpoint "renamed-aside directory: " & $asideLen & " characters"
+      require asideLen in 195 ..< 230
+      require asideLen + 1 + stored.path.extractFilename.len >= 260
+      ageTree(stored.path.parentDir, 1000)
+      let run = runCliProcess(["prune", "--keep", "0"], storeEnv(root), cwd = dir)
+      checkpoint run.errors
+      check run.exitCode == 0
+      check run.output.strip() == "v1/git-tree-sha256/" & digest
+      check contentDirs(root).len == 0
+      check dotNames(root).len == 0
 
   test "a_removal_in_progress_cannot_reach_the_writers_retry":
     let dir = scratchDir()

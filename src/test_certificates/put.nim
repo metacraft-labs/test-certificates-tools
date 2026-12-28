@@ -65,7 +65,8 @@ import ./[certificate, layout]
 
 when defined(windows):
   import std/[times, widestrs]
-  import ./windows_owner
+  import ./[directory_identity, windows_owner]
+  from std/winlean import BY_HANDLE_FILE_INFORMATION, Handle, getFileInformationByHandle
 else:
   import std/posix
   import ./[posix_at, permissions]
@@ -543,6 +544,35 @@ else:
 
   proc getLastError(): uint32 {.stdcall, dynlib: "kernel32", importc: "GetLastError".}
 
+  proc directoryIdentity(dir: string): string =
+    ## The volume serial number and file index of ``dir``; "" when there is
+    ## none. Its own handle, closed on every path: ``std/os.getFileInfo``
+    ## leaves its handle open when ``GetFileInformationByHandle`` fails. No
+    ## access rights and every share mode, so the handle never stands in a
+    ## prune's way; ``FILE_FLAG_BACKUP_SEMANTICS``, which a directory needs.
+    ## https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle
+    const
+      ShareAll = 0x7'u32 # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+      OpenExisting = 3'u32
+      BackupSemantics = 0x02000000'u32
+    let handle = createFileW(
+      newWideCString(extendedPath(dir)),
+      0,
+      ShareAll,
+      nil,
+      OpenExisting,
+      BackupSemantics,
+      0,
+    )
+    if handle == -1:
+      return ""
+    defer:
+      discard closeHandle(handle)
+    var info: BY_HANDLE_FILE_INFORMATION
+    if getFileInformationByHandle(Handle(handle), addr info) == 0:
+      return ""
+    $info.dwVolumeSerialNumber & ":" & $info.nFileIndexHigh & ":" & $info.nFileIndexLow
+
   proc writeRecord(
       root: string,
       name: StoreName,
@@ -593,6 +623,9 @@ else:
       except OSError as err:
         result.problem = "could not create '" & dir & "': " & err.msg
         return
+      # Which directory this attempt writes into, to tell it from one a
+      # producer recreated at the same path after a prune moved it aside.
+      let identity = directoryIdentity(dir)
       var keep = false
       let target = extendedPath(result.path)
       if symlinkExists(target) or dirExists(target):
@@ -622,14 +655,22 @@ else:
           setLastModificationTime(extendedPath(dir), getTime())
         except OSError:
           discard
-        result.ok = true
-        result.kept = true
+        # The kept copy counts only if its directory is still the store's.
+        if not directoryLeftStore(identity, directoryIdentity(dir)):
+          result.ok = true
+          result.kept = true
+          return
+        if attempt == 0:
+          continue
+        result.problem = "the content directory disappeared twice while it was written"
         return
       let temporary = dir / temporaryName(result.path.extractFilename)
+      var created = false
       try:
         var f: File
         if not open(f, extendedPath(temporary), fmWrite):
           raise newException(IOError, "cannot open '" & temporary & "'")
+        created = true
         try:
           f.write(bytes)
           f.flushFile()
@@ -640,17 +681,32 @@ else:
         # MoveFileExW with MOVEFILE_REPLACE_EXISTING: an atomic replace
         # within one volume.
         moveFile(extendedPath(temporary), extendedPath(result.path))
-        result.ok = true
-        return
       except CatchableError as err:
+        # Transport §2.5: a prune that took the directory costs one retry.
+        # It shows as the temporary file gone with the moved tree, or as a
+        # different directory at the path, which another producer recreated.
+        # Whether the path exists says neither: a recreated directory exists.
+        let lost =
+          (created and not fileExists(extendedPath(temporary))) or
+          directoryLeftStore(identity, directoryIdentity(dir))
         try:
           removeFile(extendedPath(temporary))
         except CatchableError:
           discard
-        if attempt == 0 and not dirExists(dir):
+        if attempt == 0 and lost:
           continue
         result.problem = "could not write '" & result.path & "': " & err.msg
         return
+      # The rename landed, but a prune may have moved the directory aside
+      # just before it, so the record is in a tree that left the store: the
+      # POSIX writer's ``stillInStore`` check, by identity.
+      if not directoryLeftStore(identity, directoryIdentity(dir)):
+        result.ok = true
+        return
+      if attempt == 0:
+        continue
+      result.problem = "the content directory disappeared twice while it was written"
+      return
 
 proc writeAs(
     role: WriterRole,

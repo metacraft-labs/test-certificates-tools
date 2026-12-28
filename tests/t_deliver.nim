@@ -15,7 +15,11 @@
 ##   keeps it and the signing writer replaces it; the signing writer refuses
 ##   an unsigned certificate.
 ## * a_protection_failure_skips_the_prune_but_delivers — an invalid scope
-##   declaration: delivered, ``pruneSkipped`` says why, nothing removed.
+##   declaration: delivered, ``pruneSkipped`` says why, nothing removed, not
+##   even an interrupted prune's leftover.
+## * without_a_head_to_protect_the_delivery_still_prunes — an unborn branch
+##   and a directory outside any repository: protection is empty, and the
+##   prune runs (an unrelated directory and a leftover go).
 ## * a_root_inside_the_tested_repository_is_refused_before_any_write
 ## * an_unresolved_root_is_refused
 ## * a_prune_error_is_not_fatal — a content directory that cannot be renamed
@@ -57,6 +61,14 @@ proc oldContentDir(root, id: string): string =
   createDir(result)
   writeFile(result / (repeat('a', 64) & ".toml"), "old\n")
   ageTree(result, 86400)
+
+proc interruptedPruneLeftover(root: string): string =
+  ## A content directory an interrupted prune renamed aside and did not
+  ## delete, holding one record.
+  result =
+    root / "v1" / "git-tree-sha1" / ("." & repeat('4', 40) & RemovalMarker & "1-1")
+  createDir(result)
+  writeFile(result / (repeat('b', 64) & ".toml"), "old\n")
 
 proc committedRepo(): string =
   result = newRepo()
@@ -187,6 +199,9 @@ suite "deliver":
         cleanup(dir)
       let root = dir / "store"
       let unrelated = oldContentDir(root, Unrelated)
+      # An interrupted prune's leftover: any prune deletes it whatever its
+      # ``keep``, so a skipped prune must not run one at all.
+      let leftover = interruptedPruneLeftover(root)
       let d = deliverBy(
         call,
         StoreRoots(user: root),
@@ -199,7 +214,56 @@ suite "deliver":
       check "not pruned" in d.pruneSkipped
       check "invalid scope declaration" in d.pruneSkipped
       check d.pruned.removed.len == 0
+      check d.pruned.leftovers.len == 0
       check dirExists(unrelated)
+      check dirExists(leftover)
+
+  test "without_a_head_to_protect_the_delivery_still_prunes":
+    # An unborn branch and a directory outside any repository have no HEAD
+    # content ids: protection succeeds and is empty, and the store is still
+    # bounded (Transport §2.5). Only the directory just written is kept.
+    let outside = scratchDir()
+    defer:
+      cleanup(outside)
+    let probe = runProcess("git", ["rev-parse", "--git-dir"], outside)
+    let unborn = newRepo()
+    defer:
+      cleanup(unborn)
+    var repositories = @[("unborn branch", unborn)]
+    if probe.started and probe.exitCode != 0:
+      repositories.add ("outside any repository", outside)
+    else:
+      echo "    SKIP (outside any repository): the temporary directory '" & outside &
+        "' is inside a git repository"
+    for (label, repository) in repositories:
+      let protection = pruneProtection(repository)
+      checkpoint label & ": " & protection.problem
+      check protection.ok
+      check protection.ids.len == 0
+      for call in Call:
+        let dir = scratchDir()
+        defer:
+          cleanup(dir)
+        let root = dir / "store"
+        let unrelated = oldContentDir(root, Unrelated)
+        let leftover = interruptedPruneLeftover(root)
+        let text = certificateText(ContentX, signed = true)
+        let d = deliverBy(
+          call,
+          StoreRoots(user: root),
+          text,
+          repository,
+          keep = 0,
+          now = getTime() + initDuration(hours = 1),
+        )
+        checkpoint label & ", " & $call & ": " & $d
+        check d.delivered
+        check d.pruneSkipped.len == 0
+        check d.pruned.ok
+        check d.pruned.errors.len == 0
+        check not dirExists(unrelated)
+        check not dirExists(leftover)
+        check readFile(d.put.path) == text
 
   test "a_root_inside_the_tested_repository_is_refused_before_any_write":
     for call in Call:

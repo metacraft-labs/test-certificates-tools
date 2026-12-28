@@ -51,6 +51,15 @@ before this file was started are in the git history.
 
 ### Fixed
 
+- On Windows, a writer whose content directory a prune moved aside now
+  retries once (Transport §2.5) in every case the POSIX writer does. It
+  compares the directory's identity (volume and file index) when the attempt
+  began with what is at the path after the rename, after keeping an existing
+  copy, and after a failed rename, where a temporary file that went with the
+  moved tree counts too. Before, it retried only when a failed rename left
+  the path gone: a directory recreated at the same path made it report a
+  failure, and a directory moved aside just before a successful rename left
+  the record in a tree outside the store while the writer reported success.
 - A store root, and its writer lock, created under a umask that removes the
   owner's write bit are now `0700` and `0600`. Before, the root came out
   unwritable and `put` failed.
