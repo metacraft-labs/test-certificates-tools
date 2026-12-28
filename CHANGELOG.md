@@ -29,9 +29,18 @@ before this file was started are in the git history.
   so a caller need not read the record again by path.
 - `listContentDirs`: the content directories of one algorithm in a store
   root, newest first.
+- `deliverCertificate` and `deliverOwnSignedCertificate`: a producer's whole
+  delivery. They refuse an unresolved user root and a root inside the tested
+  repository, write as a relay or as the signing writer, then prune the root,
+  keeping the directory just written and the repository's `HEAD` content ids.
+  When those ids cannot be computed the prune is skipped and the reason
+  reported; the certificate is still delivered. A prune error is never fatal.
 
 ### Changed
 
+- `pruneRoot` refuses a malformed protected content id and removes nothing,
+  as `prune` aborts when a required id fails. It used to drop the id and
+  prune as if it had been honoured.
 - **Windows:** `put` refuses a symbolic link or other reparse point, or a
   directory, under a certificate's name, as it already did on Linux and macOS.
   It used to follow a symbolic link there.

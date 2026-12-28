@@ -146,6 +146,27 @@ account's file is reported and left unchanged. Otherwise it writes exactly as
 `putCertificate` does: the same writer lock, the same atomic write and modes,
 and with `system` the same partition checks.
 
+A producer that issues certificates usually wants all of this at once:
+`deliverCertificate(roots, bytes, repository, keep = 20, host)` and
+`deliverOwnSignedCertificate(...)` (the signing writer; same rules as above)
+return a `Delivery`. In order, they:
+
+1. refuse an unresolved user root, writing nothing anywhere else;
+2. refuse a root inside `repository` or its working tree
+   (`rootInsideRepository`), before writing anything (`insideTree`);
+3. write the certificate to the user root (`put`);
+4. prune that root, as whoever writes a root prunes it: the `keep` newest
+   content directories stay, and so do the directory just written and every
+   `pruneProtection` id of `repository` (`pruned`).
+
+When the protection cannot be computed, for example because the repository's
+scope declaration is invalid, the prune is skipped and `pruneSkipped` says
+why; the certificate still counts as delivered (`delivered(d)`). A prune that
+cannot remove something reports it in `pruned.errors` and never undoes the
+delivery. With `repository` empty there is no inside check and no `HEAD`
+protection. `keep` is the caller's retention. Every git command runs through
+`host`.
+
 ### `find`
 
 ```
@@ -265,6 +286,8 @@ Library: `pruneProtection(repository, scopes): HeadContentIds` computes the
 complete protection set, declared scopes included (check `ok` before
 pruning; `headContentIds` is the same without the declared scopes), then
 `pruneRoot(root, keep, protectedIds, system = false): PruneResult` applies it.
+A malformed protected id protects nothing, so `pruneRoot` refuses it and
+removes nothing, leftovers included.
 
 ### `notes`
 

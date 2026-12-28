@@ -224,12 +224,23 @@ proc pruneRoot*(
   ## Prune one root. ``protectedIds`` are content ids whose directories are
   ## never removed. ``now`` is the clock the being-written guards compare
   ## with (a test seam; the default is the real clock).
+  ##
+  ## A protected id that is malformed (Content-Id §1) names no directory, so
+  ## it would protect nothing: the prune is refused before anything is
+  ## renamed or deleted, leftovers included, as Tooling §2 ``prune`` aborts
+  ## when a required id fails.
   if keep < 0:
     result.errors.add "--keep must not be negative"
     return
   if root.len == 0:
     result.errors.add "no store root to prune"
     return
+  for id in protectedIds:
+    let parsed = parseContentId(id)
+    if parsed.form == cifMalformed:
+      result.errors.add "the protected content id `" & id & "` is malformed (" &
+        parsed.problem & "); nothing was pruned (Tooling §2)"
+      return
   var anchoredRoot = root
   when defined(windows):
     if system:
@@ -299,10 +310,9 @@ proc pruneRoot*(
         result.errors.add "could not find the held layout directory: " & err.msg
         return
   var protectedDirs: seq[string]
-  for id in protectedIds:
+  for id in protectedIds: # each well-formed, checked above
     let parsed = parseContentId(id)
-    if parsed.form != cifMalformed:
-      protectedDirs.add contentDirRelative(parsed.algorithmName, parsed.digest)
+    protectedDirs.add contentDirRelative(parsed.algorithmName, parsed.digest)
   let layout = heldLayout
   result.ok = true
   if not dirExists(layout):
