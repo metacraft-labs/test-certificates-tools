@@ -22,7 +22,11 @@
 ##   and ``[certificate.signature]`` (Standard §3.4). Dropping it would name
 ##   only part of the received claim, even when the signature block is excluded
 ##   from the canonical payload (Canonical-Payload §5);
-## * a signature block with only one of ``algorithm`` and ``value``.
+## * a signature block with only one of ``algorithm`` and ``value``;
+## * a ``paths`` entry Standard §3.2.1 refuses (an empty, ``.`` or ``..``
+##   component, a backslash, a leading ``/`` or trailing ``/``): such a record
+##   is decidably invalid (Verification §4.1, §7), and naming it would store
+##   a claim about a scope nothing tracked is called.
 ##
 ## Specification: Canonical-Payload.md and Standard.md §3 of the
 ## test-certificates specification.
@@ -141,12 +145,12 @@ proc canonicalPayload*(c: Certificate): PayloadResult =
     not c.hasBase or c.base.len > 0,
     "`base` must be omitted, not emitted empty (Canonical-Payload §2 rule 10)",
   )
+  # The whole Standard §3.2.1 rule, the one a scope is computed under: a
+  # record carrying a path it refuses is decidably invalid (Verification
+  # §4.1, §7), so it has no name and is never stored.
   for p in c.paths:
-    need(
-      p.len > 0 and not p.startsWith("./") and not p.startsWith("/") and
-        not p.endsWith("/") and '\\' notin p,
-      "path `" & p & "` is not repo-relative and `/`-separated (Standard §3.2.1)",
-    )
+    let pathProblem = scopePathProblem(p)
+    need(pathProblem.len == 0, pathProblem & " (Standard §3.2.1)")
   for argv in c.commands:
     need(
       argv.len >= 1,

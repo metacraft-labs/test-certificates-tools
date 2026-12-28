@@ -262,8 +262,9 @@ decides what a push introduces and whether any of it is certified, it cannot
 fetch (`git.NoLazyFetch`, the `GIT_NO_LAZY_FETCH` variable, which reaches a child
 through the same environment on POSIX and on Windows): §4.3 allows no network
 operation with nothing to carry, and an absent remote object is the input §4.2
-names. Scoped trees use `write-tree --missing-ok`, because the plain form fetches
-every in-scope blob. A tree the clone lacks stops the scoped trees alone: each
+names. Every content id's `write-tree` uses `--missing-ok`, scoped or not,
+because the plain form fetches every blob the index names and the clone
+lacks. A tree the clone lacks stops the scoped trees alone: each
 commit's own tree still decides, and the reason is reported, because Tooling
 §4.3 allows no fetch to find out whether a scope is certified. Once there is something to carry, a note the clone lacks
 must be read rather than overwritten. A git that ignores the variable can fetch
@@ -380,14 +381,20 @@ directories, which are removed afterwards. The suite fails if it cannot
 establish these real account and permission controls.
 
 The conformance test reads the specification's `store/`, `content/`,
-`payload/` and `notes/` vectors from a checkout of
+`payload/`, `notes/` and `repository/` vectors from a checkout of
 [test-certificates-spec](https://github.com/metacraft-labs/test-certificates-spec)
 — the sibling directory `../test-certificates-spec`, or
 `$TEST_CERTIFICATES_SPEC_DIR` — at the commit `tests/spec-vectors.pin` names,
 read from git's object store so the checkout's own revision does not matter.
 Moving the pin is a deliberate change made together with whatever the new
 vectors require. Negative controls corrupt one vector per group and require
-the same checkers to report it.
+the same checkers to report it. A group `index.json` declares that the test
+neither walks nor lists with a reason fails it. Each `repository/` case's
+`build.sh` builds its repository in a fresh temporary directory, which the
+test prints and never removes; the checks then run with the library under
+the isolation the vectors' README asks for (no system or global git
+configuration, and `GIT_NO_LAZY_FETCH=1` for a partial clone), and those
+directories are the caller's to remove.
 
 The notes tests (`t_notes.nim`) run real clones against a real bare remote in
 a scratch directory, with an empty global git configuration, and race

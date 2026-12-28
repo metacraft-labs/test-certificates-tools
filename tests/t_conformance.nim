@@ -23,11 +23,30 @@
 ## * ``notes/``: ``note.txt`` split per Transport §3.1 and every piece
 ##   compared with ``expected.json``; for a writer case ``add.txt`` added and
 ##   the blob byte-compared with ``expected-note.txt`` (notes_framing_vectors).
+## * ``repository/``: each case's ``build.sh`` builds its repository in a
+##   fresh, empty directory, and every check in ``expected.json`` is computed
+##   over it with the library under the isolation the group contract asks
+##   for: an id, or a refusal naming its condition and path; a refused scope
+##   path also makes a record scoped to it unnameable (the verdict this
+##   package can give, as it does not verify); a commit being made is the
+##   library's staged state, over the index an ``index`` field names (as
+##   ``GIT_INDEX_FILE``) or the repository's own; the objects a partial
+##   clone lacks are still absent afterwards, and every index is unchanged
+##   (repository_group_conformance_vectors).
+## * ``verify/scope-path-invalid``: every record scoped with a path
+##   Standard §3.2.1 refuses is refused before naming.
+##
+## Every group ``index.json`` declares is walked, or is listed here with the
+## reason it is not: a group this walker does not know fails the test.
 ##
 ## Negative controls prove the walk is real: the number of cases walked must
 ## equal ``index.json``'s listing, and a corrupted copy of one expected value
 ## per group must be reported by the same checker. A pin the repository does
 ## not contain, and a malformed pin file, must be refused. No mocks.
+##
+## The repository group's directories are never removed: each case prints
+## where it was built, and removing them is the caller's (vectors/README.md,
+## Group 7).
 
 import std/[base64, json, sequtils, tables, unittest, algorithm]
 import ./helpers
@@ -283,8 +302,320 @@ proc checkNotesGroup(vectors: string): seq[string] =
         result.add name & ": adding add.txt did not produce expected-note.txt"
 
 # ---------------------------------------------------------------------------
+# repository/
+# ---------------------------------------------------------------------------
+
+const
+  RepositoryIsolationUnset = [
+    # The variables vectors/README.md (Group 7) has `build.sh` unset, so that
+    # a check sees the configuration of the repository and nothing else:
+    # none of these may redirect git or inject configuration.
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_DEFAULT_HASH", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_NO_LAZY_FETCH",
+  ]
+
+  RefusalConditions = {
+    # Content-Id §3's conditions, in the vocabulary of vectors/README.md.
+    "skip-worktree": ncSkipWorktree,
+    "assume-unchanged": ncAssumeUnchanged,
+    "unmerged": ncUnmerged,
+    "nested-repository-modified": ncSubmoduleModified,
+  }
+
+template withRepositoryIsolation(dir: string, partialClone: bool, body: untyped) =
+  ## Run ``body`` with this process's environment isolated as the group
+  ## contract asks: no system configuration, ``HOME`` and
+  ## ``XDG_CONFIG_HOME`` inside ``dir`` (where ``build.sh`` put them), and
+  ## none of the redirecting variables. The library's git commands inherit
+  ## this environment. A partial clone is evaluated under
+  ## ``GIT_NO_LAZY_FETCH=1`` as well, so that nothing the computation does
+  ## can fetch. Every variable is restored afterwards.
+  var saved: seq[(string, bool, string)]
+  for name in @RepositoryIsolationUnset &
+      @["GIT_CONFIG_NOSYSTEM", "HOME", "XDG_CONFIG_HOME"]:
+    saved.add (name, existsEnv(name), getEnv(name))
+  try:
+    for name in RepositoryIsolationUnset:
+      delEnv(name)
+    putEnv("GIT_CONFIG_NOSYSTEM", "1")
+    putEnv("HOME", dir / "home")
+    putEnv("XDG_CONFIG_HOME", dir / "home" / ".config")
+    if partialClone:
+      putEnv("GIT_NO_LAZY_FETCH", "1")
+    body
+  finally:
+    for (name, present, value) in saved:
+      if present:
+        putEnv(name, value)
+      else:
+        delEnv(name)
+
+proc scopedRecordProblem(scope: seq[string]): string =
+  ## Why a record scoped to ``scope`` cannot be named, or "" when it can.
+  ## This package does not verify (Tooling §1); refusing to name a record is
+  ## how it treats one as decidably invalid (Verification §4.1, §7).
+  var c: Certificate
+  c.framework = "example-framework"
+  c.project = "example"
+  c.platform = "linux/amd64"
+  c.targets = @["t-unit"]
+  c.result = "passed"
+  c.issuedAt = "2026-06-23T10:14:33Z"
+  c.issuer = "example-runner"
+  c.repo = "example"
+  c.paths = scope
+  c.content = "git-tree-sha1:" & EmptyTreeSha1
+  c.commands = @[@["example-test"]]
+  storeNameOf(c).problem
+
+proc checkRepositoryCheck(repo, gitDir: string, entry: JsonNode): string =
+  ## One entry of ``expected.json``: "" when the library agrees with it,
+  ## otherwise a sentence saying how it did not. ``gitDir`` is the
+  ## repository's git directory, which an ``index`` field is relative to.
+  let state =
+    case entry["state"].getStr
+    of "working-tree":
+      worktreeState()
+    of "commit":
+      commitState(entry["commit"].getStr)
+    of "commit-being-made":
+      stagedState()
+    else:
+      return "a state this walker does not know: " & entry["state"].getStr
+  # A commit being made with an `index` field: the temporary index git hands a
+  # pre-commit hook in GIT_INDEX_FILE (`commit -a`, `commit <paths>`), set
+  # for this check alone. The isolation has it unset otherwise.
+  let index = entry{"index"}.getStr
+  if index.len > 0:
+    if entry["state"].getStr != "commit-being-made":
+      return "an `index` field with state " & entry["state"].getStr
+    putEnv("GIT_INDEX_FILE", gitDir / index)
+  defer:
+    if index.len > 0:
+      delEnv("GIT_INDEX_FILE")
+  let algorithmName = entry["algorithm"].getStr
+  let (known, algorithm) = lookupAlgorithm(algorithmName)
+  if not known:
+    return "an algorithm this tool does not implement: " & algorithmName
+  var scope: seq[string]
+  if entry["paths"].kind == JArray:
+    for p in entry["paths"]:
+      scope.add p.getStr
+  let what =
+    entry["state"].getStr & (if index.len > 0: " (index " & index & ")"
+    else: "") & " " & algorithmName & " over " & $scope
+  let computed = computeContentId(repo, state, algorithm, scope)
+  let got =
+    "outcome " & $computed.outcome & ", id `" & computed.id & "`, " & computed.problem
+  if entry.hasKey("id"):
+    if computed.outcome != coComputed or computed.id != entry["id"].getStr:
+      return what & ": " & got & "; expected `" & entry["id"].getStr & "`"
+    return ""
+  let condition = entry["refused"].getStr
+  let path = entry["path"].getStr
+  if condition == "scope-path":
+    # A scope path is checked before anything else (Content-Id §4.1), so the
+    # refusal is the problem of the first refused path, which names it.
+    let problem = scopePathProblem(path)
+    if problem.len == 0:
+      return what & ": `" & path & "` is a valid scope path to this library"
+    if computed.outcome != coFailed or computed.problem != problem:
+      return what & ": " & got & "; expected the refusal of `" & path & "`: " & problem
+    case entry{"verdict"}.getStr
+    of "":
+      discard
+    of "decidably-invalid":
+      if scopedRecordProblem(scope).len == 0:
+        return what & ": a record scoped to it can be named; it is decidably invalid"
+    else:
+      return what & ": a verdict this walker does not know: " & entry["verdict"].getStr
+    return ""
+  var expectedCondition: NoContentIdCondition
+  var listed = false
+  for (name, value) in RefusalConditions:
+    if name == condition:
+      expectedCondition = value
+      listed = true
+  if not listed:
+    return what & ": a refusal this walker does not know: " & condition
+  if computed.outcome != coNoContentId:
+    return
+      what & ": " & got & "; expected the refusal " & condition & " of `" & path & "`"
+  # The path a refusal names is the first offending entry within scope, in
+  # index order (vectors/README.md, Group 7).
+  for refusal in computed.refusals:
+    if refusal.condition == expectedCondition and refusal.paths.len > 0 and
+        refusal.paths[0] == path:
+      return ""
+  what & ": refused with " & $computed.refusals & "; expected " & condition & " of `" &
+    path & "`"
+
+proc checkRepositoryGroup(vectors: string, only: seq[string] = @[]): seq[string] =
+  ## vectors/README.md, "Group 7": build each case's repository in a fresh,
+  ## empty directory with ``sh build.sh <dir>``, then compute every check of
+  ## ``expected.json`` over it. The directories are never removed; each is
+  ## printed. ``only`` restricts the walk to the named cases.
+  for dir in caseDirs(vectors, "repository"):
+    let name = dir.extractFilename
+    if only.len > 0 and name notin only:
+      continue
+    let built = scratchDir("tcert-repository-" & name & "-")
+    echo "repository/", name, ": built in ", built
+    let run = runProcess("sh", [dir / "build.sh", built], built)
+    if not run.started or run.exitCode != 0:
+      result.add name & ": build.sh failed (exit " & $run.exitCode & "): " & run.failure &
+        run.stderr
+      continue
+    let expected = parseJson(readFile(dir / "expected.json"))
+    let repo = built / expected["repository"].getStr
+    let absent = expected{"absent_objects"}
+    let partialClone = absent != nil and absent.len > 0
+    var failures: seq[string]
+    withRepositoryIsolation(built, partialClone):
+      let gitDir = gitRun(repo, ["rev-parse", "--absolute-git-dir"])
+      if not gitDir.started or gitDir.exitCode != 0:
+        result.add name & ": no git directory: " & gitDir.failure & gitDir.stderr
+        continue
+      let dotGit = singleLine(gitDir.stdout)
+      # Every check reads the state build.sh left (Group 7, step 3): the
+      # repository's index and every index a check names must come out of
+      # the walk byte for byte (an index is copied, never written).
+      var indexes = @[dotGit / "index"]
+      for entry in expected["checks"]:
+        let named = entry{"index"}.getStr
+        if named.len > 0 and dotGit / named notin indexes:
+          indexes.add dotGit / named
+      var before: seq[string]
+      for file in indexes:
+        before.add(
+          if fileExists(file):
+            readFile(file)
+          else:
+            ""
+        )
+      for entry in expected["checks"]:
+        let failure = checkRepositoryCheck(repo, dotGit, entry)
+        if failure.len > 0:
+          failures.add name & ": " & failure
+      for i, file in indexes:
+        if (if fileExists(file): readFile(file) else: "") != before[i]:
+          failures.add name & ": the checks changed the index " &
+            file.relativePath(dotGit)
+      # Group 7, step 4: after the last check, what the clone lacked it
+      # still lacks.
+      if partialClone:
+        for oid in absent:
+          let present =
+            gitRun(repo, ["cat-file", "-e", oid.getStr], env = [NoLazyFetch])
+          if not present.started or present.exitCode == 0:
+            failures.add name & ": object " & oid.getStr &
+              " was fetched, or could not be looked for"
+    result.add failures
+
+# ---------------------------------------------------------------------------
+
+const
+  WalkedGroups = ["store", "content", "payload", "notes", "repository"]
+    ## Walked case by case, each compared with ``index.json``.
+  UnwalkedGroups = {
+    # Not walked, each for a reason; a group in neither list fails the test.
+    "signature":
+      "this package verifies no signature (Tooling §1): a signature block is " &
+      "only told present or absent",
+    "verify":
+      "this package does not verify (Tooling §1); the cases that bear on what " &
+      "it refuses before naming are walked one by one (unknown-keys, " &
+      "content-algorithm-name, scope-path-invalid)",
+  }
 
 suite "conformance vectors":
+  test "every group index.json declares is walked, or listed with its reason":
+    let vectors = pinnedVectors()
+    for group, cases in parseJson(readFile(vectors / "index.json"))["groups"]:
+      checkpoint group
+      var reasoned = false
+      for (name, reason) in UnwalkedGroups:
+        if name == group:
+          reasoned = reason.len > 0
+      check group in WalkedGroups or reasoned
+      check cases.len > 0
+
+  test "repository_group_conformance_vectors":
+    let vectors = pinnedVectors()
+    echo "vectors extracted to ", vectors
+    var names: seq[string]
+    for d in caseDirs(vectors, "repository"):
+      names.add d.extractFilename
+    check names == indexed(vectors, "repository")
+    # The walk is driven by expected.json alone: which scope computes and
+    # which is refused is the vectors' to say, so no case is assumed here
+    # beyond the three the negative controls corrupt.
+    for required in ["bare-commit", "partial-clone-scoped", "scope-path-refused"]:
+      check required in names
+    let failures = checkRepositoryGroup(vectors)
+    for f in failures:
+      checkpoint f
+    check failures.len == 0
+
+  test "negative controls: a corrupted repository vector is reported":
+    let vectors = pinnedVectors()
+    echo "vectors extracted to ", vectors
+    # One expected id, one refused path and one absent object, each in a
+    # different case and each reported by the same checker under that case.
+    let bare = vectors / "repository" / "bare-commit" / "expected.json"
+    let ids = readFile(bare)
+    check "643d0ab6" in ids
+    writeFile(bare, ids.replace("643d0ab6", "643d0ab7"))
+    let refusedFile = vectors / "repository" / "scope-path-refused" / "expected.json"
+    let refused = parseJson(readFile(refusedFile))
+    refused["checks"].elems[3]["path"] = %"b"
+    writeFile(refusedFile, $refused)
+    let partialFile = vectors / "repository" / "partial-clone-scoped" / "expected.json"
+    let partial = parseJson(readFile(partialFile))
+    # The tree of HEAD is present in a blobless clone: claiming it absent
+    # must be caught by the absence check.
+    partial["absent_objects"].add %"3b814c2b5f7a8bfef0fce7d0462717c688e6b2e5"
+    writeFile(partialFile, $partial)
+    let failures = checkRepositoryGroup(
+      vectors, @["bare-commit", "scope-path-refused", "partial-clone-scoped"]
+    )
+    for f in failures:
+      checkpoint f
+    check failures.len == 4
+    check failures.countIt(it.startsWith("bare-commit:")) == 2
+    check failures.countIt(it.startsWith("scope-path-refused:")) == 1
+    check failures.countIt(it.startsWith("partial-clone-scoped:")) == 1
+
+  test "scope path rejection vectors cannot name store directories":
+    let vectors = pinnedVectors()
+    let dir = vectors / "verify" / "scope-path-invalid"
+    let expected = parseJson(readFile(dir / "expected.json"))
+    check expected["outcome"].getStr == "not-covered"
+    let store = scratchDir("tcert-scope-path-store-")
+    echo "verify/scope-path-invalid: store in ", store
+    var checked, present: seq[string]
+    for rejected in expected["rejected"]:
+      let name = rejected["certificate"].getStr
+      checkpoint name
+      let text = readFile(dir / "certificates" / name)
+      let parsed = parseCertificate(text)
+      require parsed.ok
+      check parsed.certificate.paths.len > 0
+      check parsed.certificate.paths.anyIt(scopePathProblem(it).len > 0)
+      check not storeNameOf(parsed.certificate).ok
+      check not putCertificate(store, text).ok
+      checked.add name
+    for kind, path in walkDir(dir / "certificates"):
+      if kind == pcFile:
+        present.add path.extractFilename
+    checked.sort()
+    present.sort()
+    check checked == present
+    check checked.len == 5
+    check not dirExists(store / "v1")
+
   test "store_path_and_content_id_conformance_vectors":
     let vectors = pinnedVectors()
     defer:

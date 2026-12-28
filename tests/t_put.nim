@@ -404,6 +404,35 @@ suite "put":
     check run.output.strip() == root / toNative(relativeOf(good))
     check "bad.toml" in run.errors
 
+  test "a record scoped with a path Standard 3.2.1 refuses cannot be named":
+    # Standard §3.2.1: no empty, `.` or `..` component and no backslash, as
+    # well as no leading `/` or `./` and no trailing `/`. A producer refuses
+    # to issue such a record and a verifier treats it as decidably invalid
+    # (Verification §4.1, §7), never normalising the path: so it has no
+    # name, and `put` stores nothing. Neighbouring valid paths keep it
+    # refused (one bad path spoils the scope); a valid scope is stored.
+    let dir = scratchDir()
+    echo "scope path refusals: store in ", dir
+    let root = dir / "store"
+    let good = certificateText(ContentX)
+    let vcs = "[certificate.vcs]\nrepo = \"example\"\n"
+    for bad in [
+      "a/../b", "./b", "a/./b", "a//b", "a\\\\b", "b/", "/b", "", ".", "..", "a/.",
+      "a/..", "../a",
+    ]:
+      let text = good.replace(vcs, vcs & "paths = [\"" & bad & "\", \"b\"]\n")
+      check text != good
+      let parsed = parseCertificate(text)
+      require parsed.ok
+      let r = putCertificate(root, text)
+      checkpoint bad & ": " & r.problem
+      check not r.ok
+      check not storeNameOf(parsed.certificate).ok
+    check not dirExists(root / "v1")
+    let scoped = good.replace(vcs, vcs & "paths = [\"a/b\", \"b\"]\n")
+    let stored = putCertificate(root, scoped)
+    check stored.ok
+
   test "system_put_refuses_to_follow_a_planted_symlink":
     when defined(windows):
       # Windows: --system is refused outright, never attempted.

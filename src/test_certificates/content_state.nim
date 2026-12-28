@@ -37,8 +37,11 @@ type
     ## Content-Id §3: working-tree states with no content id.
     ncUnmerged = "the index has unmerged entries"
     ncAssumeUnchanged = "entries are marked assume-unchanged"
-    ncSkipWorktreePresent =
-      "entries are marked skip-worktree while their file is present"
+    ncSkipWorktree =
+      "entries are kept out of the working tree (skip-worktree, as a sparse checkout " &
+      "marks every file outside its patterns), present or absent; run in a full " &
+      "checkout, or, if the framework knows which inputs its tests read, scope the " &
+      "claim to paths inside the checked-out part"
     ncSubmoduleModified = "a nested repository has modified content"
 
   Refusal* = object
@@ -78,21 +81,6 @@ proc worktreeState*(): ContentState =
 proc failed(problem: string): ComputedContentId =
   ComputedContentId(outcome: coFailed, problem: problem)
 
-proc scopePathProblem*(path: string): string =
-  ## Why ``path`` is not a valid scope path (Standard §3.2.1: repo-relative,
-  ## ``/``-separated, not beginning with ``./`` or ``/``, not ending in
-  ## ``/``), or "" when it is.
-  if path.len == 0:
-    return "an empty scope path"
-  if '\0' in path:
-    return "scope path contains NUL"
-  if path.startsWith("/") or path.endsWith("/") or '\\' in path:
-    return "scope path `" & path & "` is not repo-relative and `/`-separated"
-  for part in path.split('/'):
-    if part.len == 0 or part == "." or part == "..":
-      return "scope path `" & path & "` has an empty, `.` or `..` component"
-  ""
-
 proc repositoryTreeAlgorithm*(
     repository: string, gitExe = DefaultGitExe
 ): tuple[ok: bool, algorithm: ContentAlgorithm, problem: string] =
@@ -123,7 +111,7 @@ proc detectWorktreeConditions(
 ): tuple[ok: bool, refusals: seq[Refusal], problem: string] =
   ## Every Content-Id §3 condition among the in-scope entries of
   ## ``indexFile`` (a copy of the user's index) and the working tree.
-  var unmerged, assumeUnchanged, skipPresent, gitlinks: seq[string]
+  var unmerged, assumeUnchanged, skipWorktree, gitlinks: seq[string]
   # `ls-files -s -v`: `<tag> SP <mode> SP <object> SP <stage> TAB <path>`.
   # A lowercase tag is assume-unchanged, `S`/`s` skip-worktree, a non-zero
   # stage unmerged (git-ls-files(1), "-t" and "-v"). This listing shows the
@@ -131,6 +119,12 @@ proc detectWorktreeConditions(
   # temporary index: `gitRun` then sets `sparse.expectFilesOutsideOfPatterns`,
   # without which git clears the mark of a present file in a sparse checkout
   # while reading the index, before this listing could see it.
+  #
+  # No `--sparse`: with a sparse index, `ls-files` then lists every file a
+  # sparse-directory entry stands for, expanding it in memory without
+  # writing the index, so a scope path inside such a directory matches its
+  # files and a refusal names a file by its full path, never the directory
+  # (Content-Id §3).
   let listing = git(
     toplevel,
     @["--literal-pathspecs", "ls-files", "-z", "-s", "-v", "--"] & @scope,
@@ -157,13 +151,22 @@ proc detectWorktreeConditions(
       continue
     if tag in {'a' .. 'z'}:
       assumeUnchanged.add path
+    if mode == "040000":
+      # A sparse-directory entry, which the listing above never shows: it
+      # would stand for files this refusal could not name (Content-Id §3).
+      return (
+        false,
+        @[],
+        "`git ls-files` listed the sparse directory `" & path &
+          "` instead of its files; this git cannot be used to compute a content id",
+      )
     if tag in {'S', 's'}:
-      # Absent is how sparse checkout normally leaves a skip-worktree entry,
-      # and then the indexed content IS the content; only a present file is
-      # one git has been told not to look at.
-      let onDisk = toplevel / path
-      if fileExists(onDisk) or dirExists(onDisk) or symlinkExists(onDisk):
-        skipPresent.add path
+      # Content-Id §2, §3: a skip-worktree entry within scope leaves the
+      # state without a content id whether its file is present or absent.
+      # An absent file is one the tests could not read, and the record
+      # cannot say which files a sparse checkout left out; a present one is
+      # a file git does not read, so the id would name its indexed bytes.
+      skipWorktree.add path
     if mode == "160000":
       gitlinks.add path
   # A nested repository is identified by its checked-out commit alone, so
@@ -193,7 +196,7 @@ proc detectWorktreeConditions(
   for (condition, paths) in [
     (ncUnmerged, unmerged),
     (ncAssumeUnchanged, assumeUnchanged),
-    (ncSkipWorktreePresent, skipPresent),
+    (ncSkipWorktree, skipWorktree),
     (ncSubmoduleModified, modified),
   ]:
     if paths.len > 0:
@@ -482,7 +485,13 @@ proc computeImpl(
           return failed(update.failure)
       # `write-tree` stores its cache-tree back into the index it read,
       # which is the other reason the copy is used for the staged state.
-      let written = git(toplevel, ["write-tree"], temporaryIndex)
+      # `--missing-ok` (Content-Id §4.1): a content id needs object ids, never
+      # the objects, and this tree is also where a scoped id starts, so it
+      # can hold entries whose blobs a partial clone never fetched (an index
+      # read from a commit, skip-worktree entries outside the scope); without
+      # it `write-tree` asks the promisor remote for each of them.
+      # https://git-scm.com/docs/git-write-tree
+      let written = git(toplevel, ["write-tree", "--missing-ok"], temporaryIndex)
       if not written.ok:
         return failed(written.failure)
       tree = singleLine(written.stdout)

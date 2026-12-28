@@ -150,6 +150,25 @@ proc inScope*(path: string, scope: openArray[string]): bool =
       return true
   false
 
+proc scopePathProblem*(path: string): string =
+  ## Why ``path`` is not a valid scope path, or "" when it is. Standard
+  ## §3.2.1: repo-relative and ``/``-separated, not beginning with ``/`` or
+  ## ``./``, not ending in ``/``, with no empty, ``.`` or ``..`` component
+  ## and no backslash. Such a path is refused, never normalised: git records
+  ## no such component, and a backslash is a separator on Windows only.
+  ## Producers refuse to compute or issue for one, and a record carrying one
+  ## is decidably invalid (Verification §4.1, §7).
+  if path.len == 0:
+    return "an empty scope path"
+  if '\0' in path:
+    return "scope path contains NUL"
+  if path.startsWith("/") or path.endsWith("/") or '\\' in path:
+    return "scope path `" & path & "` is not repo-relative and `/`-separated"
+  for part in path.split('/'):
+    if part.len == 0 or part == "." or part == "..":
+      return "scope path `" & path & "` has an empty, `.` or `..` component"
+  ""
+
 proc manifestDigest*(
     entries: openArray[ManifestEntry]
 ): tuple[ok: bool, digest, problem: string] =

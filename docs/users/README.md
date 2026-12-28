@@ -151,13 +151,13 @@ A file that does not parse is still returned, with a note: whether it counts
 is your verifier's decision. An unreadable root is reported and the other
 root still searched.
 
-| Exit | Meaning                                                                                                                                                                                                                                                                                                                     |
-| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Candidates found, even if the other root could not be read or resolved (still reported).                                                                                                                                                                                                                                    |
-| 1    | No candidates found; both roots searched without root resolution or directory reading failures. Missing roots and missing or empty content directories count as completed empty searches.                                                                                                                                   |
-| 2    | The content id could not be computed: not a git repository, an unknown revision or algorithm, an algorithm this repository cannot compute, a malformed `--content`, or a state with no content id (unmerged entries, `assume-unchanged`, present `skip-worktree` entries, a modified submodule). Neither root was searched. |
-| 3    | No candidates found and a root could not be read or resolved, including unreadable intermediate or content directories. Discovery was incomplete.                                                                                                                                                                           |
-| 64   | Usage error: missing or multiple state flags, unknown arguments, missing option operands (including empty `--paths`), or `--paths` / `--algorithm` with `--content`.                                                                                                                                                        |
+| Exit | Meaning                                                                                                                                                                                                                                                                                                                                                                  |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0    | Candidates found, even if the other root could not be read or resolved (still reported).                                                                                                                                                                                                                                                                                 |
+| 1    | No candidates found; both roots searched without root resolution or directory reading failures. Missing roots and missing or empty content directories count as completed empty searches.                                                                                                                                                                                |
+| 2    | The content id could not be computed: not a git repository, an unknown revision or algorithm, an algorithm this repository cannot compute, a malformed `--content`, or a state with no content id (unmerged entries, `assume-unchanged`, `skip-worktree` entries, present or absent, as a sparse checkout leaves them, a modified submodule). Neither root was searched. |
+| 3    | No candidates found and a root could not be read or resolved, including unreadable intermediate or content directories. Discovery was incomplete.                                                                                                                                                                                                                        |
+| 64   | Usage error: missing or multiple state flags, unknown arguments, missing option operands (including empty `--paths`), or `--paths` / `--algorithm` with `--content`.                                                                                                                                                                                                     |
 
 Syntax is checked first, before computing an id or searching. After an id is
 obtained, candidates take precedence over an unreadable or unresolved root;
@@ -246,7 +246,7 @@ That declares two scopes, `["Cargo.lock", "src/db-backend"]` and `["docs"]`
 — each section is one scope, exactly like one `--paths` group of `find` — and
 never `["src/db-backend"]` alone. Paths are literal (no globbing, no
 splitting) and must be scope paths: repo-relative, `/`-separated, no leading
-or trailing `/`, no empty, `.` or `..` component. The section name only
+or trailing `/`, no empty, `.` or `..` component and no backslash. The section name only
 appears in reports. A malformed path, a `path` with no value, or any other key
 under `testCertificatesScope` makes the declaration invalid: `notes publish`
 and `notes import` then report it and do nothing, and the hook reports it and

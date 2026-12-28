@@ -24,7 +24,8 @@
 ##   reported on standard error.
 
 import std/[os, sequtils, strutils]
-import ./[roots, put, find, prune, content_state, notes, hook, scopes, version]
+import
+  ./[roots, put, find, prune, content_id, content_state, notes, hook, scopes, version]
 
 export Version
 
