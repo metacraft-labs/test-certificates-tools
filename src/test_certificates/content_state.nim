@@ -126,7 +126,11 @@ proc detectWorktreeConditions(
   var unmerged, assumeUnchanged, skipPresent, gitlinks: seq[string]
   # `ls-files -s -v`: `<tag> SP <mode> SP <object> SP <stage> TAB <path>`.
   # A lowercase tag is assume-unchanged, `S`/`s` skip-worktree, a non-zero
-  # stage unmerged (git-ls-files(1), "-t" and "-v").
+  # stage unmerged (git-ls-files(1), "-t" and "-v"). This listing shows the
+  # skip-worktree marks as the index records them because it runs on a
+  # temporary index: `gitRun` then sets `sparse.expectFilesOutsideOfPatterns`,
+  # without which git clears the mark of a present file in a sparse checkout
+  # while reading the index, before this listing could see it.
   let listing = git(
     toplevel,
     @["--literal-pathspecs", "ls-files", "-z", "-s", "-v", "--"] & @scope,

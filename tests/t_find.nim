@@ -3,6 +3,8 @@
 ##
 ## * find_unions_user_and_system_roots
 ## * find_staged_and_worktree_compute_the_content_id_without_touching_the_index
+## * worktree_id_of_a_sparse_checkout_keeps_the_indexed_content_of_absent_files
+## * worktree_id_refuses_a_file_written_back_outside_the_sparse_checkout
 ## * find_reports_none_found_apart_from_uncomputable
 ## * find_distinguishes_completed_empty_searches_and_unresolved_roots
 ## * find_distinguishes_unreadable_roots_from_empty_searches
@@ -44,6 +46,29 @@ proc copyRepo(repo: string): string =
   result = scratchDir("tcert-copy-")
   removeDir(result)
   copyDirWithPermissions(repo, result)
+
+const SparseCheckouts = [
+  # The three ways `git sparse-checkout set` builds a sparse checkout, each
+  # leaving `out/` outside the patterns: non-cone patterns, cone mode, and
+  # cone mode with a sparse index (where `out/` is one directory entry
+  # until something expands the index). git-sparse-checkout(1).
+  @["--no-cone", "/in/"],
+  @["--cone", "in"],
+  @["--cone", "--sparse-index", "in"],
+]
+
+proc sparseRepo(mode: seq[string]): string =
+  ## A repository committing ``in/a.txt`` and ``out/b.txt``, then made a
+  ## real sparse checkout of ``in/`` by ``git sparse-checkout set <mode>``.
+  ## The sparse checkout removes ``out/b.txt`` from the working tree and
+  ## marks its index entry skip-worktree.
+  result = newRepo()
+  createDir(result / "in")
+  createDir(result / "out")
+  writeFile(result / "in" / "a.txt", "a\n")
+  writeFile(result / "out" / "b.txt", "b\n")
+  commitAll(result, "base")
+  discard gitIn(result, @["sparse-checkout", "set"] & mode)
 
 suite "find":
   test "find_unions_user_and_system_roots":
@@ -264,6 +289,76 @@ suite "find":
       check git(repo, ["add", "--update"], indexFile = scratch / "index").ok
       let naive = git(repo, ["write-tree"], indexFile = scratch / "index")
       check "git-tree-sha1:" & singleLine(naive.stdout) == stale
+
+  test "worktree_id_of_a_sparse_checkout_keeps_the_indexed_content_of_absent_files":
+    # Content-Id §3 refuses a skip-worktree entry only while its file is
+    # PRESENT. Absent is how a sparse checkout normally leaves it, and then
+    # the indexed content is the content: the id is the commit's, unscoped
+    # and scoped to the excluded directory, in both algorithms. This guards
+    # against over-refusal, so it passes with or without the setting that
+    # keeps skip-worktree marks visible.
+    for mode in SparseCheckouts:
+      checkpoint "git sparse-checkout set " & mode.join(" ")
+      let repo = sparseRepo(mode)
+      defer:
+        cleanup(repo)
+      check not fileExists(repo / "out" / "b.txt")
+      check not dirExists(repo / "out")
+      let headTreeId =
+        "git-tree-sha1:" & gitIn(repo, ["rev-parse", "HEAD^{tree}"]).strip()
+      let indexBytes = readFile(repo / ".git" / "index")
+      for scope in [newSeq[string](), @["out"]]:
+        for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+          checkpoint $algorithm & " over " & $scope
+          let committed = computeContentId(repo, commitState("HEAD"), algorithm, scope)
+          let computed = computeContentId(repo, worktreeState(), algorithm, scope)
+          check committed.outcome == coComputed
+          check computed.outcome == coComputed
+          check computed.refusals.len == 0
+          check computed.id == committed.id
+          if algorithm == caGitTreeSha1 and scope.len == 0:
+            check computed.id == headTreeId
+      check readFile(repo / ".git" / "index") == indexBytes
+
+  test "worktree_id_refuses_a_file_written_back_outside_the_sparse_checkout":
+    # A tracked file outside the patterns that a program wrote back is
+    # present while its entry is skip-worktree: Content-Id §3, no content
+    # id. git clears such a mark while it reads the index unless
+    # `sparse.expectFilesOutsideOfPatterns` is set, yet `add --update` still
+    # leaves the file out, so a recipe that does not keep the mark would
+    # name the indexed bytes while the tests read the file. The test sets no
+    # mark by hand: git's own sparse checkout makes it.
+    for mode in SparseCheckouts:
+      checkpoint "git sparse-checkout set " & mode.join(" ")
+      let repo = sparseRepo(mode)
+      defer:
+        cleanup(repo)
+      check not fileExists(repo / "out" / "b.txt")
+      let headTreeId =
+        "git-tree-sha1:" & gitIn(repo, ["rev-parse", "HEAD^{tree}"]).strip()
+      let before = computeContentId(repo, worktreeState(), caGitTreeSha1)
+      check before.outcome == coComputed
+      check before.id == headTreeId
+      createDir(repo / "out")
+      writeFile(repo / "out" / "b.txt", "what the tests really read\n")
+      let indexBytes = readFile(repo / ".git" / "index")
+      for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+        checkpoint $algorithm
+        let refused = computeContentId(repo, worktreeState(), algorithm)
+        check refused.outcome == coNoContentId
+        check refused.id == ""
+        check refused.refusals ==
+          @[Refusal(condition: ncSkipWorktreePresent, paths: @["out/b.txt"])]
+      # Scoped away from the written-back file, the state has an id again.
+      let scoped = computeContentId(repo, worktreeState(), caGitTreeSha1, ["in"])
+      check scoped.outcome == coComputed
+      check scoped.id ==
+        computeContentId(repo, commitState("HEAD"), caGitTreeSha1, ["in"]).id
+      # The index being committed takes the index as it is: not refused.
+      let staged = computeContentId(repo, stagedState(), caGitTreeSha1)
+      check staged.outcome == coComputed
+      check staged.id == headTreeId
+      check readFile(repo / ".git" / "index") == indexBytes
 
   test "find_reports_none_found_apart_from_uncomputable":
     let dir = scratchDir()

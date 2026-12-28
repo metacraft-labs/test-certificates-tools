@@ -771,7 +771,8 @@ proc gitRun*(
   ## With ``indexFile``, git reads and writes that index instead of the
   ## repository's, with the split index and the filesystem monitor off for
   ## the command (both would otherwise make git write outside, or trust state
-  ## from outside, the temporary index).
+  ## from outside, the temporary index), and with every entry's
+  ## ``skip-worktree`` mark kept as the index records it (see below).
   ##
   ## ``gitExe`` is the git to run: a path, or a name looked up on ``PATH``.
   ## A program embedding this library that has resolved its own git (a build
@@ -782,6 +783,19 @@ proc gitRun*(
   if indexFile.len > 0:
     environment.add ("GIT_INDEX_FILE", indexFile)
     argv.add ["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false"]
+    # In a sparse checkout git CLEARS the skip-worktree mark of every entry
+    # whose file is present while it reads the index, unless
+    # `sparse.expectFilesOutsideOfPatterns` is true (git-config(1),
+    # https://git-scm.com/docs/git-config#Documentation/git-config.txt-sparseexpectFilesOutsideOfPatterns).
+    # A temporary index is only ever used to compute a content id, and a
+    # tracked file written back outside the patterns is exactly the state
+    # Content-Id §3 says has no id: `ls-files -v` must show its mark so that
+    # the recipe refuses, and every other command of the recipe (`add
+    # --update`, `write-tree`, ...) must read the same marks the detection
+    # read. Without this, `ls-files -v` shows an ordinary entry, while `add
+    # --update` still leaves the file out, so the id names the indexed bytes
+    # while the tests read the file.
+    argv.add ["-c", "sparse.expectFilesOutsideOfPatterns=true"]
   environment.add env
   argv.add args
   runProcess(
