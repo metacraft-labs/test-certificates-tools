@@ -922,6 +922,20 @@ suite "find":
     # it is refused.
     check computeContentId(repo, worktreeState(), ["g"]).outcome == coComputed
     check computeContentId(repo, worktreeState(), ["f"]).outcome == coNoContentId
+    # The staged state has an id: a commit takes the index as it is, and the
+    # mark only stops git from looking at the working tree (Content-Id §3,
+    # §5).
+    let stagedAssumed = computeContentId(repo, stagedState())
+    check stagedAssumed.outcome == coComputed
+    check stagedAssumed.id == "git-tree-sha1:" & gitIn(repo, ["write-tree"]).strip()
+    # Two conditions at once: each is named (Content-Id §3).
+    discard gitIn(repo, ["update-index", "--skip-worktree", "g"])
+    check computeContentId(repo, worktreeState()).refusals ==
+      @[
+        Refusal(condition: ncAssumeUnchanged, paths: @["f"]),
+        Refusal(condition: ncSkipWorktree, paths: @["g"]),
+      ]
+    discard gitIn(repo, ["update-index", "--no-skip-worktree", "g"])
     discard gitIn(repo, ["update-index", "--no-assume-unchanged", "f"])
     discard gitIn(repo, ["update-index", "--skip-worktree", "g"])
     run = runCliProcess(["find", "--worktree"], env, cwd = repo)

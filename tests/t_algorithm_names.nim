@@ -59,7 +59,21 @@ suite "portable algorithm names":
     defer:
       cleanup(dir)
     let root = dir / "store"
-    for name in ["future-v2", "-", "0", "com0", "lpt0", "con-v2", repeat('x', 64)]:
+    # `lpt10` is not a reserved device name (only `lpt1`-`lpt9` are), and a
+    # name that merely extends a §4 one is a different, unknown algorithm
+    # (Content-Id §1).
+    for name in [
+      "future-v2",
+      "-",
+      "0",
+      "com0",
+      "lpt0",
+      "con-v2",
+      "lpt10",
+      "com10",
+      "git-tree-sha512",
+      repeat('x', 64),
+    ]:
       let content = name & ":a"
       check parseContentId(content).form == cifUnknownAlgorithm
       let file = dir / "input.toml"
@@ -91,6 +105,12 @@ suite "content id forms":
       ("future:AB", "future", "AB"),
       ("future:", "future", ""),
       ("future:ab cd", "future", "ab cd"),
+      ("git-tree-sha1:" & repeat('a', 39) & "A", "git-tree-sha1", repeat('a', 39) & "A"),
+      ("git-tree-sha1:" & hex40 & "a", "git-tree-sha1", hex40 & "a"),
+      ("git tree:" & hex40, "git tree", hex40),
+      ("git\ntree:" & hex40, "git\ntree", hex40),
+      ("git\0tree:" & hex40, "git\0tree", hex40),
+      ("", "", ""),
     ]:
       checkpoint escape(text)
       let parsed = parseContentId(text)
@@ -102,6 +122,9 @@ suite "content id forms":
     # The controls: the same shapes, well-formed, are not refused.
     check parseContentId("git-tree-sha1:" & hex40).form == cifWellFormed
     check parseContentId("future:ab").form == cifUnknownAlgorithm
+    let unknown = parseContentId("git-tree-sha512:" & repeat('a', 128))
+    check unknown.form == cifUnknownAlgorithm
+    check unknown.algorithmName == "git-tree-sha512"
 
   test "manifest_nul_path_is_a_refusal_and_other_bad_entries_are_errors":
     let digest = sha256Hex("x")

@@ -559,6 +559,32 @@ suite "conformance vectors":
       checkpoint f
     check failures.len == 0
 
+  test "a_bare_repository_commit_has_the_manifest_of_its_working_clone":
+    # Content-Id §5: a committed state needs only objects, so a bare
+    # repository computes it, and an id names content, not where it was
+    # computed: every algorithm and scope gives what the non-bare repository
+    # the bare one was cloned from gives. `repository/bare-commit` checks the
+    # git-tree ids; this adds the manifest, which reads every blob.
+    let scratch = scratchDir("tcert-bare-")
+    defer:
+      cleanup(scratch)
+    let repo = scratch / "repo"
+    createDir(repo / "src")
+    discard gitIn(repo, ["init", "-q"])
+    writeFile(repo / "src" / "a.c", "int a;\n")
+    writeFile(repo / "README", "bare\n")
+    commitAll(repo, "base")
+    let bare = scratch / "bare.git"
+    discard gitIn(scratch, ["clone", "-q", "--bare", repo, bare])
+    for algorithm in [caGitTreeSha1, caManifestV1Sha256]:
+      for scope in [newSeq[string](), @["src"], @["README"]]:
+        checkpoint $algorithm & " over " & $scope
+        let inBare = computeContentId(bare, commitState("HEAD"), algorithm, scope)
+        let inRepo = computeContentId(repo, commitState("HEAD"), algorithm, scope)
+        check inBare.outcome == coComputed
+        check inRepo.outcome == coComputed
+        check inBare.id == inRepo.id
+
   test "negative controls: a corrupted repository vector is reported":
     let vectors = pinnedVectors()
     echo "vectors extracted to ", vectors
