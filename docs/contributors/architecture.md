@@ -372,6 +372,17 @@ test seams (`PutStepHook`, `PruneStepHook`, `pruneRoot(now = …)`) choose the
 interleaving and the real code does the rest. Each test file's header says
 what it covers.
 
+Every callback type a caller supplies is `{.closure, gcsafe.}`, and every
+public routine is `gcsafe`, so a caller whose own code is `gcsafe` can use
+the library. `tests/t_gcsafe.nim` checks both when it compiles. It finds the
+public routines by reading the sources of the modules `test_certificates`
+imports, so a new one is checked without editing the test. A new callback
+type is not found that way: declare it `{.closure, gcsafe.}` and add a call
+to it in `callsEveryCallbackType`. A test callback that reads a variable a
+test body declares (a global, since a test body is top-level code) wraps
+that body in `{.cast(gcsafe).}` with a comment saying why; `src/` has no
+such cast.
+
 On Linux, the permission tests need a distinct `nobody` account, `setfacl` and
 `setpriv`, and root over a second account. The test binary gets that without
 sudo where it can (see its header): it re-executes itself under `unshare

@@ -72,7 +72,7 @@ else:
   import ./[posix_at, permissions]
 
 type
-  PutStepHook* = proc(attempt: int) {.closure.}
+  PutStepHook* = proc(attempt: int) {.closure, gcsafe.}
     ## A test seam: called with the attempt number (0, then 1 on a retry) at
     ## one named step of a write (``beforeRename``, ``beforeInspect``).
     ## ``nil`` in production.
@@ -104,8 +104,8 @@ proc keepExisting(
     role: WriterRole,
     signed: bool,
     name: StoreName,
-    ownerProblem: proc(): string {.closure.},
-    readExisting: proc(): ExistingRead {.closure.},
+    ownerProblem: proc(): string {.closure, gcsafe.},
+    readExisting: proc(): ExistingRead {.closure, gcsafe.},
 ): tuple[keep: bool, problem: string] =
   ## The replace decision, the ONLY place the two writers differ. Called
   ## under the writer lock, once the name is known to hold a regular file

@@ -171,16 +171,20 @@ suite "put":
         dir,
         unsigned,
         beforeRename = proc(attempt: int) =
-          inspectedLock = true
-          # Separate open file descriptions contend even in one process.
-          contender = posix.open((dir / ".write-lock").cstring, O_RDWR)
-          require contender >= 0
-          let acquired = flock(contender, 2 or 4) # LOCK_EX | LOCK_NB
-          let lockError = errno
-          check acquired == -1
-          check lockError == EWOULDBLOCK or lockError == EAGAIN
-          if acquired == 0:
-            discard flock(contender, 8) # Let the negative control finish cleanly.
+          # A test's body is top-level code, so the variables it declares are
+          # globals, and a callback reading one is not inferred gcsafe. It runs on
+          # this thread only, which the cast states.
+          {.cast(gcsafe).}:
+            inspectedLock = true
+            # Separate open file descriptions contend even in one process.
+            contender = posix.open((dir / ".write-lock").cstring, O_RDWR)
+            require contender >= 0
+            let acquired = flock(contender, 2 or 4) # LOCK_EX | LOCK_NB
+            let lockError = errno
+            check acquired == -1
+            check lockError == EWOULDBLOCK or lockError == EAGAIN
+            if acquired == 0:
+              discard flock(contender, 8) # Let the negative control finish cleanly.
         ,
       )
       check first.ok
@@ -1003,11 +1007,12 @@ suite "the two writers":
           root,
           signedOne,
           beforeRename = proc(attempt: int) =
-            var signal = 'g'
-            discard posix.write(go[1], addr signal, 1)
-            sleep(200)
-            var status: cint
-            waited = waitpid(pid, status, WNOHANG) == 0,
+            {.cast(gcsafe).}:
+              var signal = 'g'
+              discard posix.write(go[1], addr signal, 1)
+              sleep(200)
+              var status: cint
+              waited = waitpid(pid, status, WNOHANG) == 0,
         )
         discard posix.close(go[1])
         var status: cint

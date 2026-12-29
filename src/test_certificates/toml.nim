@@ -380,7 +380,9 @@ proc parseKey(p: var Parser): seq[string] =
 # Values
 # ---------------------------------------------------------------------------
 
-proc parseValue(p: var Parser): TomlNode
+proc parseValue(p: var Parser): TomlNode {.gcsafe.}
+  ## Declared ``gcsafe`` here because the effects of a forward declaration
+  ## are not inferred, and the library's callers may be ``gcsafe``.
 
 proc isDecInt(t: string): bool =
   ## ``[+-]?(0|[1-9](_?[0-9])*)``
@@ -614,7 +616,7 @@ proc parseArray(p: var Parser): TomlNode =
       return
     p.fail("expected `,` or `]` in an array")
 
-proc parseValue(p: var Parser): TomlNode =
+proc parseValue(p: var Parser): TomlNode {.gcsafe.} =
   if p.atEnd:
     p.fail("expected a value")
   case p.peek

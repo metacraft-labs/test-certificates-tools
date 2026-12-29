@@ -46,16 +46,16 @@ type
       ## Non-empty when no prune ran after a delivery: why the protection
       ## could not be computed. Empty when nothing was delivered.
 
-  DeliveryWriter = proc(root, bytes: string): PutResult {.nimcall.}
+  DeliveryWriter = proc(root, bytes: string): PutResult {.nimcall, gcsafe.}
 
 proc delivered*(d: Delivery): bool =
   ## Whether the certificate is in the store, whatever became of the prune.
   d.put.ok
 
-proc relayWrite(root, bytes: string): PutResult =
+proc relayWrite(root, bytes: string): PutResult {.gcsafe.} =
   putCertificate(root, bytes)
 
-proc signerWrite(root, bytes: string): PutResult =
+proc signerWrite(root, bytes: string): PutResult {.gcsafe.} =
   putOwnSignedCertificate(root, bytes)
 
 proc deliverWith(

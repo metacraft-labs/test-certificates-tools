@@ -139,11 +139,15 @@ suite "find":
       resolveRoots(
         hostPlatform(),
         proc(n: string): string =
-          (
-            if n == "TEST_CERTIFICATES_DIR": user
-            elif n == "TEST_CERTIFICATES_SYSTEM_DIR": dir / "system"
-            else: ""
-          ),
+          # A test's body is top-level code, so the variables it declares are
+          # globals, and a callback reading one is not inferred gcsafe. It runs on
+          # this thread only, which the cast states.
+          {.cast(gcsafe).}:
+            (
+              if n == "TEST_CERTIFICATES_DIR": user
+              elif n == "TEST_CERTIFICATES_SYSTEM_DIR": dir / "system"
+              else: ""
+            ),
         account,
       ),
       content,

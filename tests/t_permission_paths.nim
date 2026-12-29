@@ -95,12 +95,16 @@ suite "system store path permissions":
         keep = 0,
         system = true,
         onStep = proc(stage: PruneStage, relative: string) =
-          if stage == psChosen:
-            moveDir(content, dir / "original")
-            createDir(content)
-            require chmod(content.cstring, Mode(0o777)) == 0
-            writeFile(content / "sentinel", "unchanged")
-            replaced = true
+          # A test's body is top-level code, so the variables it declares are
+          # globals, and a callback reading one is not inferred gcsafe. It runs on
+          # this thread only, which the cast states.
+          {.cast(gcsafe).}:
+            if stage == psChosen:
+              moveDir(content, dir / "original")
+              createDir(content)
+              require chmod(content.cstring, Mode(0o777)) == 0
+              writeFile(content / "sentinel", "unchanged")
+              replaced = true
         ,
       )
       require replaced
@@ -130,12 +134,13 @@ suite "system store path permissions":
         keep = 0,
         system = true,
         onStep = proc(stage: PruneStage, relative: string) =
-          if stage == psDetached:
-            for kind, path in walkDir(put.path.parentDir.parentDir):
-              if path.lastPathPart.startsWith("."):
-                moveDir(path, dir / "detached-original")
-                createSymlink(outside, path)
-                replaced = true
+          {.cast(gcsafe).}:
+            if stage == psDetached:
+              for kind, path in walkDir(put.path.parentDir.parentDir):
+                if path.lastPathPart.startsWith("."):
+                  moveDir(path, dir / "detached-original")
+                  createSymlink(outside, path)
+                  replaced = true
         ,
       )
       require replaced

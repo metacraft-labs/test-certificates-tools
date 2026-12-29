@@ -211,9 +211,13 @@ suite "runProcess, every platform":
       getCurrentDir(),
       input = data,
       onStdout = proc(chunk: openArray[char]): bool =
-        for c in chunk:
-          received.add c
-        true,
+        # A test's body is top-level code, so the variables it declares are
+        # globals, and a callback reading one is not inferred gcsafe. It runs on
+        # this thread only, which the cast states.
+        {.cast(gcsafe).}:
+          for c in chunk:
+            received.add c
+          true,
     )
     check all.exitCode == 0
     check all.stdout == ""
@@ -225,8 +229,9 @@ suite "runProcess, every platform":
       getCurrentDir(),
       input = data,
       onStdout = proc(chunk: openArray[char]): bool =
-        inc pieces
-        false,
+        {.cast(gcsafe).}:
+          inc pieces
+          false,
     )
     check stopped.stopped
     check not stopped.started

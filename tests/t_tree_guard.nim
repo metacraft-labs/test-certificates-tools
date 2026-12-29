@@ -135,9 +135,13 @@ suite "tree guard":
     # names no top level and the directory alone is checked.
     let host = ContentIdHost(
       runGit: proc(call: GitInvocation): GitRun =
-        var c = call
-        c.env.add ceiling
-        defaultGitRunner()(c)
+        # A test's body is top-level code, so the variables it declares are
+        # globals, and a callback reading one is not inferred gcsafe. It runs on
+        # this thread only, which the cast states.
+        {.cast(gcsafe).}:
+          var c = call
+          c.env.add ceiling
+          defaultGitRunner()(c)
     )
     check rootInsideRepository(dir / "work" / "store", dir / "work", host).inside
     check not rootInsideRepository(dir / "store", dir / "work", host).inside
@@ -153,8 +157,9 @@ suite "tree guard":
     require git.len > 0
     let host = ContentIdHost(
       runGit: proc(call: GitInvocation): GitRun =
-        ran.add call.args
-        defaultGitRunner(git)(call)
+        {.cast(gcsafe).}:
+          ran.add call.args
+          defaultGitRunner(git)(call)
     )
     let savedPath = getEnv("PATH")
     putEnv("PATH", "")

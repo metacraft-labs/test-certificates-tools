@@ -40,7 +40,7 @@ type
     rpMacos
     rpWindows
 
-  Environment* = proc(name: string): string {.closure.}
+  Environment* = proc(name: string): string {.closure, gcsafe.}
     ## Reads one environment variable; "" when unset.
 
   StoreRoots* = object

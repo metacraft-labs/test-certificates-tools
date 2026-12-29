@@ -536,38 +536,40 @@ suite "prune":
     let later = getTime() + initDuration(hours = 2)
 
     let hook: PutStepHook = proc(attempt: int) =
-      if attempt != 0:
-        return
-      # The writer has created the directory and flushed its temporary
-      # file; now a prune runs to completion.
-      let pruned = pruneRoot(
-        store,
-        keep = 0,
-        now = later,
-        onStep = proc(stage: PruneStage, relative: string) =
-          if stage == psDetached:
-            # One atomic step has taken the directory out of the store: its
-            # path is gone, the renamed tree holds the writer's temporary file.
-            observedDetached = true
-            check not dirExists(contentDir)
-            let aside = dotNames(store)
-            check aside.len == 1
-            check toSeq(walkDir(aside[0])).len == 1
-            # Another writer starts while the old directory is detached.
-            # It waits on the first writer's root lock. A synchronous call
-            # here would deadlock: serialized writers cannot interleave in
-            # the old test's way, but pruning still can detach the directory.
-            var env = newStringTable(modeCaseSensitive)
-            for key, value in envPairs():
-              env[key] = value
-            env["TEST_CERTIFICATES_DIR"] = store
-            retryingProcess = startProcess(
-              cliBinary(), args = @["put", incoming], env = env, options = {}
-            )
-        ,
-      )
-      check pruned.removed == @[relativeDirOf(first)]
-      check pruned.errors.len == 0
+      {.cast(gcsafe).}:
+        if attempt != 0:
+          return
+        # The writer has created the directory and flushed its temporary
+        # file; now a prune runs to completion.
+        let pruned = pruneRoot(
+          store,
+          keep = 0,
+          now = later,
+          onStep = proc(stage: PruneStage, relative: string) =
+            {.cast(gcsafe).}:
+              if stage == psDetached:
+                # One atomic step has taken the directory out of the store: its
+                # path is gone, the renamed tree holds the writer's temporary file.
+                observedDetached = true
+                check not dirExists(contentDir)
+                let aside = dotNames(store)
+                check aside.len == 1
+                check toSeq(walkDir(aside[0])).len == 1
+                # Another writer starts while the old directory is detached.
+                # It waits on the first writer's root lock. A synchronous call
+                # here would deadlock: serialized writers cannot interleave in
+                # the old test's way, but pruning still can detach the directory.
+                var env = newStringTable(modeCaseSensitive)
+                for key, value in envPairs():
+                  env[key] = value
+                env["TEST_CERTIFICATES_DIR"] = store
+                retryingProcess = startProcess(
+                  cliBinary(), args = @["put", incoming], env = env, options = {}
+                )
+          ,
+        )
+        check pruned.removed == @[relativeDirOf(first)]
+        check pruned.errors.len == 0
 
     let r = putCertificate(store, first, beforeRename = hook)
     check observedDetached
@@ -598,8 +600,9 @@ suite "prune":
     let contentDir = store / toNative(relativeOf(text)).parentDir
     let aside = contentDir.parentDir / (".x" & RemovalMarker & "test")
     let hook: PutStepHook = proc(attempt: int) =
-      if attempt == 0:
-        moveDir(contentDir, aside)
+      {.cast(gcsafe).}:
+        if attempt == 0:
+          moveDir(contentDir, aside)
     let r = putCertificate(store, text, beforeRename = hook)
     check r.ok
     check r.retried
@@ -628,11 +631,12 @@ suite "prune":
     let aside = contentDir.parentDir / (".x" & RemovalMarker & "recreated")
     var attempts: seq[int]
     let hook: PutStepHook = proc(attempt: int) =
-      attempts.add attempt
-      if attempt == 0:
-        moveDir(contentDir, aside)
-        createDir(contentDir)
-        setFilePermissions(contentDir, {fpUserRead, fpUserWrite, fpUserExec})
+      {.cast(gcsafe).}:
+        attempts.add attempt
+        if attempt == 0:
+          moveDir(contentDir, aside)
+          createDir(contentDir)
+          setFilePermissions(contentDir, {fpUserRead, fpUserWrite, fpUserExec})
     let r = putCertificate(store, text, beforeRename = hook)
     checkpoint r.problem
     check attempts == @[0, 1]
@@ -667,13 +671,14 @@ suite "prune":
       var attempts: seq[int]
       var removed: seq[string]
       let hook: PutStepHook = proc(attempt: int) =
-        attempts.add attempt
-        if attempt == 0:
-          # A clock two hours ahead, so the prune does not see the
-          # directory as being written into.
-          removed = pruneRoot(
-            store, keep = 0, now = getTime() + initDuration(hours = 2)
-          ).removed
+        {.cast(gcsafe).}:
+          attempts.add attempt
+          if attempt == 0:
+            # A clock two hours ahead, so the prune does not see the
+            # directory as being written into.
+            removed = pruneRoot(
+              store, keep = 0, now = getTime() + initDuration(hours = 2)
+            ).removed
       let r =
         if signer:
           putOwnSignedCertificate(store, text, beforeInspect = hook)
@@ -775,9 +780,10 @@ suite "prune":
     # The signing writer replaces the stored copy, so every attempt writes a
     # temporary file and renames it.
     let hook: PutStepHook = proc(attempt: int) =
-      lockstepLog.send "writer attempt " & $attempt & " before rename"
-      toPruner.send "go"
-      discard toWriter.awaitMessage()
+      {.cast(gcsafe).}:
+        lockstepLog.send "writer attempt " & $attempt & " before rename"
+        toPruner.send "go"
+        discard toWriter.awaitMessage()
     let written = putOwnSignedCertificate(store, text, beforeRename = hook)
     toPruner.send "go" # if the writer stopped early, let the prune finish
     joinThread(pruner)

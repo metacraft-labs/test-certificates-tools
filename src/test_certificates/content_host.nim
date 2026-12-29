@@ -19,20 +19,23 @@ type
     ##
     ## The paths are those the git runner's commands see: the temporary
     ## directory must be one the runner's git can read and write.
-    createTempDir*: proc(prefix, suffix: string): string {.closure.}
+    ##
+    ## Every field is ``gcsafe``, as is every callback the library takes, so
+    ## that a ``gcsafe`` caller can use the library.
+    createTempDir*: proc(prefix, suffix: string): string {.closure, gcsafe.}
       ## Create a new, empty directory and answer its path.
-    removeDir*: proc(path: string) {.closure.}
+    removeDir*: proc(path: string) {.closure, gcsafe.}
       ## Remove that directory and everything in it, once the computation
       ## is done with it.
-    fileExists*: proc(path: string): bool {.closure.}
+    fileExists*: proc(path: string): bool {.closure, gcsafe.}
       ## Whether ``path`` is an existing file (following symbolic links).
-    dirExists*: proc(path: string): bool {.closure.}
+    dirExists*: proc(path: string): bool {.closure, gcsafe.}
       ## Whether ``path`` is an existing directory (following symbolic links).
-    symlinkExists*: proc(path: string): bool {.closure.}
+    symlinkExists*: proc(path: string): bool {.closure, gcsafe.}
       ## Whether ``path`` is a symbolic link, dangling or not.
-    copyFile*: proc(source, dest: string) {.closure.}
+    copyFile*: proc(source, dest: string) {.closure, gcsafe.}
       ## Copy the file ``source`` to the new file ``dest``, byte for byte.
-    setModificationTime*: proc(path: string, unixSeconds: int64) {.closure.}
+    setModificationTime*: proc(path: string, unixSeconds: int64) {.closure, gcsafe.}
       ## Set the file's modification time to ``unixSeconds`` after the epoch.
 
   ContentIdHost* = object

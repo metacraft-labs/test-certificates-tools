@@ -204,10 +204,11 @@ suite "content-id host seam":
     let inner = defaultGitRunner(gitExe)
     let noBlobs = ContentIdHost(
       runGit: proc(call: GitInvocation): GitRun =
-        if "cat-file" in call.args:
-          GitRun(started: true, exitCode: 128, stderr: planted & "\n")
-        else:
-          inner(call)
+        {.cast(gcsafe).}:
+          if "cat-file" in call.args:
+            GitRun(started: true, exitCode: 128, stderr: planted & "\n")
+          else:
+            inner(call)
     )
     for c in all:
       if c.native or c.algorithm != caManifestV1Sha256 or c.label != "ordinary" or
@@ -232,23 +233,29 @@ suite "content-id host seam":
     let std = defaultContentIdFiles()
     var files = ContentIdFiles() # symlinkExists left nil: the default is used
     files.createTempDir = proc(prefix, suffix: string): string =
-      result = std.createTempDir(prefix, suffix)
-      operations.add "createTempDir " & result
+      {.cast(gcsafe).}:
+        result = std.createTempDir(prefix, suffix)
+        operations.add "createTempDir " & result
     files.removeDir = proc(path: string) =
-      operations.add "removeDir " & path
-      std.removeDir(path)
+      {.cast(gcsafe).}:
+        operations.add "removeDir " & path
+        std.removeDir(path)
     files.fileExists = proc(path: string): bool =
-      operations.add "fileExists " & path
-      std.fileExists(path)
+      {.cast(gcsafe).}:
+        operations.add "fileExists " & path
+        std.fileExists(path)
     files.dirExists = proc(path: string): bool =
-      operations.add "dirExists " & path
-      std.dirExists(path)
+      {.cast(gcsafe).}:
+        operations.add "dirExists " & path
+        std.dirExists(path)
     files.copyFile = proc(source, dest: string) =
-      operations.add "copyFile " & source & " " & dest
-      std.copyFile(source, dest)
+      {.cast(gcsafe).}:
+        operations.add "copyFile " & source & " " & dest
+        std.copyFile(source, dest)
     files.setModificationTime = proc(path: string, unixSeconds: int64) =
-      operations.add "setModificationTime " & path & " " & $unixSeconds
-      std.setModificationTime(path, unixSeconds)
+      {.cast(gcsafe).}:
+        operations.add "setModificationTime " & path & " " & $unixSeconds
+        std.setModificationTime(path, unixSeconds)
     let host = ContentIdHost(files: files)
     let computed = computeContentId(repo, worktreeState(), host = host)
     check computed == computeContentId(repo, worktreeState())

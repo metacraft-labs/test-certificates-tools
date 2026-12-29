@@ -42,7 +42,7 @@ type
     psChosen ## Chosen for removal, nothing changed yet.
     psDetached ## Renamed aside: out of the store, its tree not yet deleted.
 
-  PruneStepHook* = proc(stage: PruneStage, relative: string) {.closure.}
+  PruneStepHook* = proc(stage: PruneStage, relative: string) {.closure, gcsafe.}
     ## A test seam interleaving a writer with one directory's removal. ``nil``
     ## in production.
 

@@ -11,7 +11,7 @@ const DefaultGitExe* = "git"
   ## ``git`` on ``PATH``.
 
 type
-  OutputSink* = proc(data: openArray[char]): bool {.closure.}
+  OutputSink* = proc(data: openArray[char]): bool {.closure, gcsafe.}
     ## Receives a process's standard output piece by piece as it arrives
     ## (``runProcess(onStdout = …)``); answers false to stop the process.
 
@@ -55,7 +55,7 @@ type
     input*: string ## Standard input; "" means an empty one.
     timeoutMs*: int ## 0 means no limit; otherwise stop the command after it.
 
-  GitRunner* = proc(call: GitInvocation): GitRun {.closure.}
+  GitRunner* = proc(call: GitInvocation): GitRun {.closure, gcsafe.}
     ## Runs one ``GitInvocation`` and answers what happened, as ``gitRun``
     ## does: ``started`` false (with ``failure``) when it could not run at
     ## all, otherwise its exit status, stdout and stderr, apart. For callers

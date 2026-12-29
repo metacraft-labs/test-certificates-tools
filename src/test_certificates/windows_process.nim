@@ -249,7 +249,7 @@ when defined(windows):
   .}
 
   type
-    WinOutputSink* = proc(data: openArray[char]): bool {.closure.}
+    WinOutputSink* = proc(data: openArray[char]): bool {.closure, gcsafe.}
       ## See ``git.OutputSink``.
 
     WinRun* = object

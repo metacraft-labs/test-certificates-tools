@@ -38,6 +38,14 @@ before this file was started are in the git history.
 
 ### Changed
 
+- Every callback a caller supplies is now `{.closure, gcsafe.}`: `GitRunner`,
+  `OutputSink`, each `ContentIdFiles` field, `PutStepHook`, `PruneStepHook`
+  and `Environment`. A caller's callback must therefore be `gcsafe` (it may
+  not touch a global holding garbage-collected memory). In exchange every
+  public routine is `gcsafe`, so a caller whose own code is `gcsafe` can use
+  the library. Before, a `gcsafe` caller could not call the content-id
+  recipe through its own host, or `put`, `prune` or `deliver` at all.
+
 - `pruneRoot` refuses a malformed protected content id and removes nothing,
   as `prune` aborts when a required id fails. It used to drop the id and
   prune as if it had been honoured.
